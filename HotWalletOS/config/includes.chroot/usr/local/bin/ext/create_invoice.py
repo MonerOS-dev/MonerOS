@@ -18,7 +18,7 @@ address = input("Pay To address: ").strip()
 ticker = "XMR" if choice == "2" else "BTC"
 amount = input(f"Payment Amount ({ticker}): ").strip()
 
-password = getpass.getpass("Master Password: ")
+password = getpass.getpass("Invoice Password: ")
 
 if not address or not amount or not password:
     print("Error: All fields are required.")

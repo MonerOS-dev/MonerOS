@@ -167,7 +167,7 @@ tip_val_input = float('$TIP_VAL')
 fee_sats = 0
 deserialize_json = {}
 try:
-    res = subprocess.run([electrum_path, 'deserialize', psbt_hex], capture_output=True, text=True, timeout=5)
+    res = subprocess.run([electrum_path, 'deserialize', psbt_hex], capture_output=True, text=True, timeout=60)
     if res.returncode == 0 and res.stdout.strip():
         deserialize_json = json.loads(res.stdout)
         total_in = sum(i.get('value_sats', 0) for i in deserialize_json.get('inputs', []))

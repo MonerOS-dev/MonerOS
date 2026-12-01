@@ -39,10 +39,10 @@ trap cleanup EXIT
 
 
 # Production version vs non-production
-
 # Do NOT change this to false unless you know what you're doing!
 # Setting to false will disable the firewall and allow ssh with username=user and password=live
 PRODUCTION=true
+
 MODS_DIR="$HOME/MonerOS/admin_mods"
 BUILD_DIR="$HOME/MonerOS/HotWalletOS"
 UFW_HOOK="01-outbound-only-ufw.chroot"
