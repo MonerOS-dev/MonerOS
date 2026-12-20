@@ -5,6 +5,7 @@ case $1 in prereqs) prereqs; exit 0;; esac
 
 # The blocking loop
 while [ -n "$(blkid -t LABEL='CWOS_BOOT')" ]; do
+    clear
     echo "======================================================"
     echo "  CRITICAL SECURITY ERROR: COLD WALLET DETECTED!      "
     echo "  PLEASE DISCONNECT THE COLD WALLET TO CONTINUE.      "

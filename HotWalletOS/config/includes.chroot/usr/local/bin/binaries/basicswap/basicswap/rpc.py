@@ -12,12 +12,14 @@ import threading
 import time
 import traceback
 import urllib
+import weakref
 from xmlrpc.client import (
     Fault,
     Transport,
     SafeTransport,
 )
 from .util import jsonDecimal
+from .util.network import rpc_deadline
 
 
 class RPCError(ValueError):
@@ -145,21 +147,23 @@ class Jsonrpc:
 
             request_body = {"method": method, "params": params, "id": self.__request_id}
 
-            connection.putrequest("POST", self.__handler)
-            headers.append(("Content-Type", "application/json"))
-            headers.append(("User-Agent", "jsonrpc"))
+            with rpc_deadline(connection.timeout) as deadline:
+                connection.putrequest("POST", self.__handler)
+                headers.append(("Content-Type", "application/json"))
+                headers.append(("User-Agent", "jsonrpc"))
 
-            if self.__auth:
-                headers.append(("Authorization", self.__auth))
+                if self.__auth:
+                    headers.append(("Authorization", self.__auth))
 
-            self.__transport.send_headers(connection, headers)
-            self.__transport.send_content(
-                connection,
-                json.dumps(request_body, default=jsonDecimal).encode("utf-8"),
-            )
-            self.__request_id += 1
+                self.__transport.send_headers(connection, headers)
+                self.__transport.send_content(
+                    connection,
+                    json.dumps(request_body, default=jsonDecimal).encode("utf-8"),
+                )
+                self.__request_id += 1
+                deadline.track(connection.sock)
 
-            return connection.getresponse().read()
+                return connection.getresponse().read()
 
         except Fault:
             raise
@@ -172,12 +176,21 @@ class Jsonrpc:
 # the node has already closed.
 RPC_KEEPALIVE_SECONDS = 15
 _thread_rpc_conns = threading.local()
+_kept_rpc_conns = weakref.WeakSet()
+_kept_rpc_conns_lock = threading.Lock()
+
+
+class _ThreadRpcConns(dict):
+    # Freed when its thread exits
+    def __del__(self):
+        for conn, _ in self.values():
+            conn.close()
 
 
 def _thread_rpc_connection(url: str) -> Jsonrpc:
     conns = getattr(_thread_rpc_conns, "conns", None)
     if conns is None:
-        conns = _thread_rpc_conns.conns = {}
+        conns = _thread_rpc_conns.conns = _ThreadRpcConns()
     entry = conns.get(url)
     if entry is not None:
         conn, last_used = entry
@@ -186,7 +199,17 @@ def _thread_rpc_connection(url: str) -> Jsonrpc:
         conn.close()
     conn = Jsonrpc(url)
     conns[url] = (conn, 0.0)
+    with _kept_rpc_conns_lock:
+        _kept_rpc_conns.add(conn)
     return conn
+
+
+def close_rpc_connections() -> None:
+    # Litecoin Core waits out rpcservertimeout on every idle connection before it can stop
+    with _kept_rpc_conns_lock:
+        conns = list(_kept_rpc_conns)
+    for conn in conns:
+        conn.close()
 
 
 def callrpc(

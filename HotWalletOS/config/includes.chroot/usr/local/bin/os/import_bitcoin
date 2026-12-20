@@ -21,19 +21,8 @@ if [ "$SUBDIR_COUNT" -eq 0 ]; then
 fi
 
 # Force electrum to use TOR
-electrum setconfig proxy socks5:127.0.0.1:9050
+/usr/local/bin/electrum setconfig proxy socks5:127.0.0.1:9050
 
-# Check if local Fulcrum server is active and listening on port 50001
-if ss -tln | grep -q ":50001" || nc -z 127.0.0.1 50001 2>/dev/null; then
-    echo "=== Local Fulcrum server detected! Configuring Electrum to use local backend ==="
-    electrum setconfig oneserver true
-    electrum setconfig server 127.0.0.1:50001:t
-else
-    #echo "=== Local Fulcrum server not running. Falling back to public servers over Tor ==="
-    electrum setconfig oneserver false
-    # Clear any previous local server pinning if it exists
-    electrum setconfig server "" 2>/dev/null || true
-fi
 
 # Ensure Electrum daemon is running
 if ! electrum daemon status > /dev/null 2>&1; then
@@ -41,6 +30,9 @@ if ! electrum daemon status > /dev/null 2>&1; then
     electrum daemon -d
     sleep 2
 fi
+
+# Set electrum to target next block. Default is 2 (Higher fees but less risk of being stalled)
+/usr/local/bin/electrum setconfig fee_policy.default '"eta:1"'
 
 
 for dir in "$BASE_DIR"/*/; do

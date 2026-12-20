@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+set -u
+
+# ---------------------------------------------------------
+#  UI THEME (Stealth)
+# ---------------------------------------------------------
+export PATH=$PATH:/usr/sbin:/sbin:/usr/local/bin
+export TERM=linux
+stty sane
+
+if [ "$TERM" = "linux" ]; then
+    echo -ne "\e]P459cbe8"
+    echo -ne "\e]P7ffffff"
+    clear
+fi
+
+export NEWT_COLORS='
+  root=black,black
+  window=blue,black
+  shadow=black,black
+  border=blue,black
+  title=blue,black
+  textbox=white,black
+  label=white,black
+  listbox=white,black
+  actlistbox=black,blue
+  button=white,black
+  actbutton=black,white
+  entry=white,black
+'
+
+# Configuration
+WATCH_DIR="/mnt/sallyport/watch_ethereum"
+BASE_DIR="/mnt/vault/ethereum"
+LOG_FILE="/tmp/logs/sign_ethereum.log"
+
+mkdir -p "$(dirname "$LOG_FILE")"
+log() { printf '[%s] %s\n' "$(date '+%F %T')" "$1" >> "$LOG_FILE"; }
+
+if ! command -v jq >/dev/null 2>&1; then
+    log "ERROR: 'jq' is required but not installed."
+    exit 1
+fi
+
+if ! python3 -c "import eth_account" >/dev/null 2>&1; then
+    log "ERROR: Python package 'eth_account' is required for offline Ethereum signing."
+    exit 1
+fi
+
+SIGNED_COUNT=0
+ERROR_COUNT=0
+
+find_keystore() {
+    local addr_dir="$1"
+    local addr_lower="${2,,}"
+
+    if [ -f "$addr_dir/keystore.json" ]; then
+        printf '%s\n' "$addr_dir/keystore.json"
+        return 0
+    fi
+
+    local match
+    match=$(find "$addr_dir" -maxdepth 2 -type f \( -iname "*${addr_lower}*.json" -o -name "UTC--*.json" \) | sort | head -n 1)
+    if [ -n "$match" ] && [ -f "$match" ]; then
+        printf '%s\n' "$match"
+        return 0
+    fi
+
+    return 1
+}
+
+mapfile -t UNSIGNED_LIST < <(find "$WATCH_DIR" -type f -name "unsigned_tx_*.json" | sort)
+[ ${#UNSIGNED_LIST[@]} -eq 0 ] && exit 0
+
+for TX_PATH in "${UNSIGNED_LIST[@]}"; do
+    SUB_DIR=$(basename "$(dirname "$TX_PATH")")
+    OUTDIR="$WATCH_DIR/$SUB_DIR"
+    UNSIGNED_FILE=$(basename "$TX_PATH")
+
+    ID_PART="${UNSIGNED_FILE#unsigned_tx_}"
+    ID_PART="${ID_PART%.json}"
+
+    RECORD_FILE="$OUTDIR/unsigned_record_${ID_PART}"
+    SIGNED_RECORD_FILE="$OUTDIR/signed_record_${ID_PART}"
+    SIGNED_TX_FINAL="$OUTDIR/signed_tx_${ID_PART}.json"
+
+    if [ -f "$RECORD_FILE" ]; then
+        RECORD_CONTENT=$(cat "$RECORD_FILE")
+    else
+        RECORD_CONTENT="No record details found for ID: $ID_PART\nAddress: $SUB_DIR"
+    fi
+
+    # Prompt user with whiptail (Yes = Approve/Sign, No = Deny)
+    whiptail --title " Review Ethereum Transaction " \
+             --fb \
+             --yes-button "Approve" \
+             --no-button "Deny" \
+             --yesno "$RECORD_CONTENT" 15 54
+    CHOICE=$?
+
+    if [ "$CHOICE" -ne 0 ]; then
+        log "User chose to DENY/DELETE transaction $ID_PART for $SUB_DIR"
+        rm -f "$TX_PATH" "$RECORD_FILE"
+        continue
+    fi
+
+    KEYSTORE_PATH=$(find_keystore "$BASE_DIR/$SUB_DIR" "$SUB_DIR") || true
+
+    if [ -z "$KEYSTORE_PATH" ] || [ ! -f "$KEYSTORE_PATH" ]; then
+        log "ERROR: Keystore file not found under $BASE_DIR/$SUB_DIR for address $SUB_DIR"
+        ERROR_COUNT=$((ERROR_COUNT + 1))
+        continue
+    fi
+
+    log "Processing and signing $UNSIGNED_FILE for $SUB_DIR"
+
+    TMP_SIGNED_JSON="/tmp/eth_signed_${ID_PART}_$$.json"
+
+    # Sign every transaction in the unsigned payload offline using empty keystore password
+    python3 - "$TX_PATH" "$KEYSTORE_PATH" "$SUB_DIR" "$TMP_SIGNED_JSON" 2>>"$LOG_FILE" <<'PY'
+import json
+import sys
+from eth_account import Account
+
+tx_path, keystore_path, expected_addr, out_path = sys.argv[1:5]
+password = ""
+
+with open(tx_path, "r", encoding="utf-8") as f:
+    unsigned_payload = json.load(f)
+
+with open(keystore_path, "r", encoding="utf-8") as f:
+    keystore_data = json.load(f)
+
+private_key = Account.decrypt(keystore_data, password)
+acct = Account.from_key(private_key)
+
+if acct.address.lower() != expected_addr.lower():
+    raise ValueError(f"Keystore address {acct.address} does not match directory {expected_addr}")
+
+tx_list = unsigned_payload.get("transactions", [])
+if not tx_list:
+    raise ValueError("No transactions found in unsigned payload")
+
+signed_txs = []
+for tx in tx_list:
+    tx_dict = {
+        "from": acct.address,
+        "to": tx["to"],
+        "value": int(tx["value_wei"]),
+        "nonce": int(tx["nonce"]),
+        "gas": int(tx["gas"]),
+        "gasPrice": int(tx["gas_price_wei"]),
+        "chainId": int(tx["chain_id"]),
+    }
+    if "data" in tx and tx["data"]:
+        tx_dict["data"] = tx["data"]
+
+    signed = acct.sign_transaction(tx_dict)
+    raw_hex = signed.raw_transaction.hex() if hasattr(signed, "raw_transaction") else signed.rawTransaction.hex()
+    if not raw_hex.startswith("0x"):
+        raw_hex = "0x" + raw_hex
+
+    signed_txs.append({
+        "nonce": tx_dict["nonce"],
+        "to": tx_dict["to"],
+        "value_wei": str(tx_dict["value"]),
+        "raw_tx": raw_hex,
+        "hash": signed.hash.hex() if signed.hash.hex().startswith("0x") else "0x" + signed.hash.hex()
+    })
+
+output_obj = {
+    "from": acct.address,
+    "chain_id": int(unsigned_payload.get("chain_id", tx_list[0]["chain_id"])),
+    "complete": True,
+    "transactions": signed_txs
+}
+
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(output_obj, f, indent=2)
+PY
+    SIGN_STATUS=$?
+
+    if [ "$SIGN_STATUS" -eq 0 ] && [ -s "$TMP_SIGNED_JSON" ]; then
+        mv "$TMP_SIGNED_JSON" "$SIGNED_TX_FINAL"
+        rm -f "$TX_PATH"
+        if [ -f "$RECORD_FILE" ]; then
+            mv "$RECORD_FILE" "$SIGNED_RECORD_FILE"
+            log "Renamed record to signed_record_${ID_PART}"
+        fi
+        SIGNED_COUNT=$((SIGNED_COUNT + 1))
+        log "SUCCESS: Signed Ethereum transaction(s) for $SUB_DIR ($ID_PART)"
+    else
+        rm -f "$TMP_SIGNED_JSON"
+        ERROR_COUNT=$((ERROR_COUNT + 1))
+        log "ERROR: Failed to sign $UNSIGNED_FILE for $SUB_DIR"
+    fi
+done
+
+log "--- Ethereum Signing Session Complete (signed=$SIGNED_COUNT, errors=$ERROR_COUNT) ---"
+[ "$ERROR_COUNT" -eq 0 ] || exit 1

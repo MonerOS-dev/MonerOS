@@ -5,6 +5,7 @@ case $1 in prereqs) prereqs; exit 0;; esac
 
 # The loop exits only when the drive is detected
 while [ -z "$(blkid -t LABEL='HWOS_SALLY')" ]; do
+    clear
     echo "======================================================"
     echo "                INSERT HotWalletOS                    "
     echo "======================================================"

@@ -54,14 +54,18 @@
             <label class="block mb-1.5 text-sm font-medium text-coolGray-800 dark:text-white">Contract locked (hours)</label>
             <div class="relative">
               <div class="flex absolute inset-y-0 left-0 items-center pl-3 pointer-events-none">{{ input_time_svg | safe }}</div>
-              <input class="pl-10 hover:border-blue-500 bg-gray-50 text-gray-900 appearance-none pr-3 dark:bg-gray-500 dark:text-white border border-gray-300 dark:border-gray-400 dark:text-gray-50 dark:placeholder-white text-sm rounded-lg outline-none focus:ring-blue-500 focus:border-blue-500 block w-full p-2.5 focus:ring-0" type="number" name="lockhrs" min="1" max="24" value="{{ data.lockhrs }}">
+              <input class="pl-10 hover:border-blue-500 bg-gray-50 text-gray-900 appearance-none pr-3 dark:bg-gray-500 dark:text-white border border-gray-300 dark:border-gray-400 dark:text-gray-50 dark:placeholder-white text-sm rounded-lg outline-none focus:ring-blue-500 focus:border-blue-500 block w-full p-2.5 focus:ring-0" type="number" name="lockhrs" min="{{ data.min_lockhrs }}" max="24" value="{{ data.lockhrs }}">
             </div>
             <div class="mt-2 flex flex-wrap gap-2">
               {% for h in [4, 8, 12, 24] %}
               <button type="button" data-set-value="{{ h }}" data-target-name="lockhrs" class="py-1 px-2 bg-blue-500 hover:bg-blue-600 text-white text-xs rounded-md focus:outline-none">{{ h }}h</button>
               {% endfor %}
             </div>
+            {% if data.swap_type == 'evm_xmr_swap' %}
+            <p class="text-xs text-gray-500 dark:text-gray-300 mt-2">Length of each of three windows: to lock both coins and release the EVM lock, then for the XMR side to claim it, then for the EVM side to refund it. After that the XMR side can claim again.</p>
+            {% else %}
             <p class="text-xs text-gray-500 dark:text-gray-300 mt-2">Maximum time allowed to complete the swap once a bid is accepted. If it isn't finished in time, the locked funds can be refunded{% if data.swap_style != 'xmr' %}; the participate transaction is locked for half this time{% endif %}.</p>
+            {% endif %}
           </div>
           {% endif %}
         </div>
@@ -111,6 +115,7 @@
                 <option value="10" {% if data.fee_from_extra==10 %} selected{% endif %}>10%</option>
                 <option value="50" {% if data.fee_from_extra==50 %} selected{% endif %}>50%</option>
                 <option value="100" {% if data.fee_from_extra==100 %} selected{% endif %}>100%</option>
+                {% if data.fee_from_extra not in (0, 10, 50, 100) %}<option value="{{ data.fee_from_extra }}" selected>{{ data.fee_from_extra }}%</option>{% endif %}
               </select>
             </div>
             <p class="text-xs text-gray-500 dark:text-gray-300 mt-2">Optional extra fee bump applied on top of the estimate to help confirm faster when the network is busy.</p>
@@ -135,6 +140,7 @@
                 <option value="10" {% if data.fee_to_extra==10 %} selected{% endif %}>10%</option>
                 <option value="50" {% if data.fee_to_extra==50 %} selected{% endif %}>50%</option>
                 <option value="100" {% if data.fee_to_extra==100 %} selected{% endif %}>100%</option>
+                {% if data.fee_to_extra not in (0, 10, 50, 100) %}<option value="{{ data.fee_to_extra }}" selected>{{ data.fee_to_extra }}%</option>{% endif %}
               </select>
             </div>
             <p class="text-xs text-gray-500 dark:text-gray-300 mt-2">Optional extra fee bump applied on top of the estimate to help confirm faster when the network is busy.</p>

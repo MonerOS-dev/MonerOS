@@ -40,15 +40,19 @@ while true; do
                       --nocancel \
                       --ok-button "Select" \
                       --menu "\nChoose a crypto..." \
-                      16 50 7 \
+                      14 50 5 \
                       " Monero" "" \
                       " Bitcoin" "" \
+                      " Ethereum" "" \
+                      " USDC" "" \
                       " Main Menu" "" \
                       3>&1 1>&2 2>&3)
 
     case "$OPTION" in
         " Monero") /usr/local/bin/os/create_monero ;;
         " Bitcoin") /usr/local/bin/os/create_bitcoin ;;
+        " Ethereum") /usr/local/bin/os/create_ethereum ;;
+        " USDC") /usr/local/bin/os/create_usdc ;;
         " Main Menu") /usr/local/bin/os/main_menu ;;
     esac
 done

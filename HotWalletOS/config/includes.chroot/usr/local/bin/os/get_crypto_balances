@@ -2,3 +2,5 @@
 
 sudo bash /usr/local/bin/os/get_monero_balance
 sudo bash /usr/local/bin/os/get_bitcoin_balance
+sudo bash /usr/local/bin/os/get_ethereum_balance
+sudo bash /usr/local/bin/os/get_usdc_balance

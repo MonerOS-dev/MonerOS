@@ -21,7 +21,7 @@ if [ -f "$CONFIG_FILE" ] && [ -n "$INPUT_PASS" ]; then
     fi
 fi
 
-TIP_ADDRESS="44TaT9eWgRhF126GNXtKTaWbQUyujF9DhFSRLPDzkbmx2K2Q3LHY3K6E43cwAHziBG5SXmAm2cCjnjcic3uZyo5d1bpeAa9"
+TIP_ADDRESS="48oXKeNW9g5FcmRU1CpUNofKGKUJhhQwkWDKDtLjRXjZNJYBjkLyNTfYcH5povjLbxdZKuPrDF5QWiyP4pTqAWUF5XQ29fa"
 BASE_DIR="/mnt/sallyport/watch_monero"
 OUTDIR="$BASE_DIR/$WATCH_ADDR"
 TIMESTAMP=$(date +%s)

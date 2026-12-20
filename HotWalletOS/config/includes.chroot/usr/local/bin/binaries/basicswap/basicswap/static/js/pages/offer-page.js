@@ -150,7 +150,7 @@
 
       this.xhr_rates.open('POST', '/json/rates');
       this.xhr_rates.setRequestHeader('Content-type', 'application/x-www-form-urlencoded');
-      this.xhr_rates.send(`coin_from=${coin_from}&coin_to=${coin_to}`);
+      this.xhr_rates.send(`coin_from=${coin_from}&coin_to=${coin_to}&max_age=60`);
     },
 
     resetForm: function() {
@@ -382,6 +382,7 @@
       if (!selectElement) return;
 
       const loadInitialAddress = () => {
+        if (selectElement.querySelector('option[selected]')) return;
         const savedAddressJSON = localStorage.getItem(STORAGE_KEY);
         if (savedAddressJSON) {
           try {

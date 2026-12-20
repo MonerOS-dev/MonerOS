@@ -15,14 +15,19 @@ from basicswap.util import (
 from basicswap.chainparams import (
     Coins,
     chainparams,
+    evm_contract_coins,
     getCoinIdFromTicker,
 )
 from basicswap.basicswap_util import (
     ActionTypes,
     BidStates,
     DebugTypes,
+    bidStatesForSwapType,
     canAcceptBidState,
     getLastBidState,
+    inactive_states,
+    isErrorBidState,
+    isFailingBidState,
     strBidState,
     strTxState,
     strTxType,
@@ -33,6 +38,8 @@ from basicswap.basicswap_util import (
 )
 
 from basicswap.protocols.xmr_swap_1 import getChainBSplitKey, getChainBRemoteSplitKey
+import basicswap.protocols.evm_xmr_swap_1 as evm_xmr_swap_1
+from basicswap.interface.base import Curves
 
 PAGE_LIMIT = 1000
 
@@ -155,11 +162,11 @@ def getTxSpendHex(bid, tx_type):
     return obj.spend_txid.hex() + " {}".format(obj.spend_n)
 
 
-def listBidStates():
-    rv = []
-    for s in BidStates:
-        rv.append((int(s), strBidState(s)))
-    return rv
+def listBidStates(swap_type=None):
+    states = (
+        bidStatesForSwapType(swap_type) if swap_type is not None else list(BidStates)
+    )
+    return [(int(s), strBidState(s)) for s in states]
 
 
 def listBidActions():
@@ -167,6 +174,126 @@ def listBidActions():
     for a in ActionTypes:
         rv.append((int(a), a.name))
     return rv
+
+
+def describeEvmXmrState(bid, offer, evm_swap, ci_from, ci_to) -> str:
+    evm_is_from: bool = Coins(offer.coin_from) in evm_contract_coins
+    evm: str = (ci_from if evm_is_from else ci_to).ticker()
+    xmr: str = (ci_to if evm_is_from else ci_from).ticker()
+    state = bid.state
+    if state == BidStates.BID_ACCEPTED:
+        return f"Bid accepted, waiting for the {evm} lock"
+    if state == BidStates.XMR_SWAP_SCRIPT_COIN_LOCKED:
+        if evm_swap is None or evm_swap.b_lock_tx_id is None:
+            return f"{evm} lock sent, waiting for the {xmr} lock"
+        return f"{xmr} lock sent, waiting for it to confirm and the {evm} lock to be released"
+    if state == BidStates.XMR_SWAP_NOSCRIPT_COIN_LOCKED:
+        return f"Both locks confirmed, waiting for the {evm} side to release the {evm} lock"
+    if state == BidStates.XMR_SWAP_LOCK_RELEASED:
+        return f"{evm} lock released, waiting for the {xmr} side to claim it"
+    if state == BidStates.XMR_SWAP_SCRIPT_TX_REDEEMED:
+        return f"{evm} lock claimed, waiting for the {evm} side to spend the {xmr} lock"
+    if state == BidStates.XMR_SWAP_NOSCRIPT_TX_REDEEMED:
+        return f"{xmr} lock spend tx sent, waiting for it to confirm in chain"
+    return ""
+
+
+def txDepth(swap_client, ci, height, tip=None) -> int | None:
+    """Confirmations of a tx mined at height, from tip or the cached chain height."""
+    if tip is None:
+        tip = swap_client.coin_clients[ci.coin_type()]["chain_height"]
+    if not tip or not height:
+        return None
+    # XMR-based chain heights count blocks, so the difference is the depth
+    return tip - height + (0 if ci.coin_type() in swap_client.xmr_based_coins else 1)
+
+
+def addEvmXmrSwapData(
+    swap_client, data, bid, offer, evm_swap, show_txns, show_lock_transfers
+) -> None:
+    evm_is_from: bool = Coins(offer.coin_from) in evm_contract_coins
+    ci_evm = swap_client.ci(Coins(offer.coin_from if evm_is_from else offer.coin_to))
+    ci_xmr = swap_client.ci(Coins(offer.coin_to if evm_is_from else offer.coin_from))
+    evm: str = ci_evm.ticker()
+    data["evm_xmr_swap"] = True
+    data["coin_a_lock_refund_tx_est_final"] = "None"
+    if evm_swap is None:
+        return
+    if evm_swap.timeout1:
+        data["evm_timeouts"] = [
+            (f"{evm} lock refundable until (unless released)", evm_swap.timeout1),
+            (f"{evm} lock claimable until", evm_swap.timeout2),
+            (f"{evm} lock late refund until", evm_swap.timeout3),
+            (f"{evm} lock claimable again from", evm_swap.timeout3),
+        ]
+    if not show_txns:
+        return
+
+    txns = []
+    # The cached height is polled every 20-30s, behind a receipt on a fast chain
+    evm_tip = None
+    # Each call can wait out the RPC timeout on every endpoint, so one failure ends them
+    evm_reachable: bool = True
+    for tx_type, txid in (
+        (f"{evm} Lock", evm_swap.evm_lock_tx_id),
+        (f"{evm} Lock Claim", evm_swap.evm_spend_tx_id),
+        (f"{evm} Lock Refund", evm_swap.evm_refund_tx_id),
+        (f"{evm} Gas Drip", evm_swap.gas_drip_txid),
+    ):
+        if txid is None:
+            continue
+        confirms = None
+        if evm_reachable:
+            try:
+                receipt = ci_evm.rpc.get_receipt(txid)
+                if receipt is not None:
+                    if evm_tip is None:
+                        evm_tip = ci_evm.getChainHeight()
+                    confirms = txDepth(
+                        swap_client, ci_evm, receipt["blockNumber"], evm_tip
+                    )
+            except Exception as e:
+                evm_reachable = False
+                swap_client.log.debug(f"{evm} tx {txid.hex()} lookup failed: {e}")
+        txns.append({"type": tx_type, "txid": txid.hex(), "confirms": confirms})
+    if evm_swap.b_lock_tx_id is not None:
+        height = bid.xmr_b_lock_tx.chain_height if bid.xmr_b_lock_tx else None
+        txns.append(
+            {
+                "type": "Chain B Lock",
+                "txid": evm_swap.b_lock_tx_id.hex(),
+                "confirms": txDepth(swap_client, ci_xmr, height),
+            }
+        )
+    for tx_type, tx in bid.txns.items():
+        txns.append(
+            {
+                "type": strTxType(tx_type),
+                "txid": tx.txid.hex(),
+                "confirms": txDepth(swap_client, ci_xmr, tx.chain_height),
+            }
+        )
+    data["txns"] = txns
+
+    if (
+        ci_xmr.curve_type() == Curves.ed25519
+        and evm_swap.evm_kbv
+        and evm_swap.xmr_kbv
+        and evm_swap.evm_pkbs
+        and evm_swap.xmr_pkbs
+    ):
+        kbv, Kbs = evm_xmr_swap_1.sharedKeys(swap_client, ci_xmr, evm_swap)
+        data["xmr_b_shared_address"] = ci_xmr.encodeSharedAddress(
+            ci_xmr.getPubkey(kbv), Kbs
+        )
+        data["xmr_b_shared_viewkey"] = ci_xmr.encodeKey(kbv)
+        if show_lock_transfers:
+            data["lock_transfers"] = json.dumps(
+                ci_xmr.showLockTransfers(kbv, Kbs, bid.chain_b_height_start),
+                indent=4,
+            )
+    elif show_lock_transfers:
+        data["lock_transfers"] = "Shared address not yet known."
 
 
 def describeBid(
@@ -188,6 +315,10 @@ def describeBid(
     reverse_bid: bool = swap_client.is_reverse_ads_bid(offer.coin_from, offer.coin_to)
     ci_leader = ci_to if reverse_bid else ci_from
     ci_follower = ci_from if reverse_bid else ci_to
+    if offer.swap_type == SwapTypes.EVM_XMR_SWAP and (
+        Coins(offer.coin_to) in evm_contract_coins
+    ):
+        ci_leader, ci_follower = ci_to, ci_from
 
     bid_amount: int = bid.amount
     bid_amount_to: int = bid.amount_to
@@ -252,7 +383,11 @@ def describeBid(
             state_description = "Bid abandoned"
         elif bid.state == BidStates.BID_ERROR:
             state_description = "Bid error"
-    elif offer.swap_type == SwapTypes.XMR_SWAP:
+    elif offer.swap_type == SwapTypes.EVM_XMR_SWAP and (
+        evm_description := describeEvmXmrState(bid, offer, xmr_swap, ci_from, ci_to)
+    ):
+        state_description = evm_description
+    elif offer.swap_type in (SwapTypes.XMR_SWAP, SwapTypes.EVM_XMR_SWAP):
         if bid.state == BidStates.BID_SENT:
             state_description = "Bid sent, waiting for offerer to accept"
         elif bid.state == BidStates.BID_RECEIVING:
@@ -401,9 +536,19 @@ def describeBid(
         "message_nets": bid.message_nets,
     }
 
+    if not for_api and offer.swap_type in (SwapTypes.XMR_SWAP, SwapTypes.EVM_XMR_SWAP):
+        data["bid_rate_inverse"] = (
+            ci_from.format_amount(ci_from.make_int(ci_to.COIN() / bid_rate, r=1))
+            if bid_rate > 0
+            else None
+        )
+        data["progress_steps"] = describeAdsProgress(
+            bid, xmr_swap, ci_leader.ticker(), ci_follower.ticker()
+        )
+
     if edit_bid:
         data["bid_state_ind"] = int(bid.state)
-        data["bid_states"] = listBidStates()
+        data["bid_states"] = listBidStates(offer.swap_type)
 
         if swap_client.debug_ui:
             data["debug_ind"] = bid.debug_ind
@@ -413,20 +558,13 @@ def describeBid(
         if offer.swap_type == SwapTypes.XMR_SWAP:
             txns = []
             if bid.xmr_a_lock_tx:
-                confirms = None
-                if (
-                    swap_client.coin_clients[ci_leader.coin_type()]["chain_height"]
-                    and bid.xmr_a_lock_tx.chain_height
-                ):
-                    confirms = (
-                        swap_client.coin_clients[ci_leader.coin_type()]["chain_height"]
-                        - bid.xmr_a_lock_tx.chain_height
-                    ) + 1
                 txns.append(
                     {
                         "type": "Chain A Lock",
                         "txid": hex_or_none(bid.xmr_a_lock_tx.txid),
-                        "confirms": confirms,
+                        "confirms": txDepth(
+                            swap_client, ci_leader, bid.xmr_a_lock_tx.chain_height
+                        ),
                     }
                 )
             if bid.xmr_a_lock_spend_tx:
@@ -436,63 +574,53 @@ def describeBid(
                         "txid": bid.xmr_a_lock_spend_tx.txid.hex(),
                     }
                 )
-            chain_b_height = swap_client.coin_clients[ci_follower.coin_type()][
-                "chain_height"
-            ]
-            # XMR-based chain heights count blocks, so the difference is the depth
-            chain_b_offset: int = (
-                0 if ci_follower.coin_type() in swap_client.xmr_based_coins else 1
-            )
             if bid.xmr_b_lock_tx:
-                confirms = None
-                if chain_b_height and bid.xmr_b_lock_tx.chain_height:
-                    confirms = (
-                        chain_b_height - bid.xmr_b_lock_tx.chain_height + chain_b_offset
-                    )
                 txns.append(
                     {
                         "type": "Chain B Lock",
                         "txid": bid.xmr_b_lock_tx.txid.hex(),
-                        "confirms": confirms,
+                        "confirms": txDepth(
+                            swap_client, ci_follower, bid.xmr_b_lock_tx.chain_height
+                        ),
                     }
                 )
             if bid.xmr_b_lock_tx and bid.xmr_b_lock_tx.spend_txid:
-                confirms = None
                 spend_tx = bid.getTxnByTxid(bid.xmr_b_lock_tx.spend_txid)
-                if chain_b_height and spend_tx and spend_tx.chain_height:
-                    confirms = chain_b_height - spend_tx.chain_height + chain_b_offset
                 txns.append(
                     {
                         "type": "Chain B Lock Spend",
                         "txid": bid.xmr_b_lock_tx.spend_txid.hex(),
-                        "confirms": confirms,
+                        "confirms": txDepth(
+                            swap_client,
+                            ci_follower,
+                            spend_tx.chain_height if spend_tx else None,
+                        ),
                     }
                 )
-            chain_a_height = swap_client.coin_clients[ci_leader.coin_type()][
-                "chain_height"
-            ]
             if xmr_swap.a_lock_refund_tx:
-                confirms = None
                 refund_tx = bid.txns.get(TxTypes.XMR_SWAP_A_LOCK_REFUND)
-                if chain_a_height and refund_tx and refund_tx.block_height:
-                    confirms = (chain_a_height - refund_tx.block_height) + 1
                 txns.append(
                     {
                         "type": strTxType(TxTypes.XMR_SWAP_A_LOCK_REFUND),
                         "txid": xmr_swap.a_lock_refund_tx_id.hex(),
-                        "confirms": confirms,
+                        "confirms": txDepth(
+                            swap_client,
+                            ci_leader,
+                            refund_tx.block_height if refund_tx else None,
+                        ),
                     }
                 )
             if xmr_swap.a_lock_refund_spend_tx:
-                confirms = None
                 refund_spend_tx = bid.txns.get(TxTypes.XMR_SWAP_A_LOCK_REFUND_SPEND)
-                if chain_a_height and refund_spend_tx and refund_spend_tx.chain_height:
-                    confirms = (chain_a_height - refund_spend_tx.chain_height) + 1
                 txns.append(
                     {
                         "type": strTxType(TxTypes.XMR_SWAP_A_LOCK_REFUND_SPEND),
                         "txid": xmr_swap.a_lock_refund_spend_tx_id.hex(),
-                        "confirms": confirms,
+                        "confirms": txDepth(
+                            swap_client,
+                            ci_leader,
+                            refund_spend_tx.chain_height if refund_spend_tx else None,
+                        ),
                     }
                 )
             for tx_type, tx in bid.txns.items():
@@ -574,7 +702,13 @@ def describeBid(
                     bid.participate_tx.tx_data
                 )
 
+    if offer.swap_type == SwapTypes.EVM_XMR_SWAP:
+        addEvmXmrSwapData(
+            swap_client, data, bid, offer, xmr_swap, show_txns, show_lock_transfers
+        )
+
     if offer.swap_type == SwapTypes.XMR_SWAP:
+        data["coin_a_ticker"] = ci_leader.ticker()
         data["coin_a_lock_refund_tx_est_final"] = "None"
         data["coin_a_lock_refund_swipe_tx_est_final"] = "None"
 
@@ -592,7 +726,7 @@ def describeBid(
                 if coin_mtp is not None:
                     data["coin_a_lock_refund_tx_est_final"] = coin_mtp + seconds_locked
                 data["coin_a_last_median_time"] = swap_client.coin_clients[
-                    offer.coin_from
+                    ci_leader.coin_type()
                 ]["chain_median_time"]
 
             if TxTypes.XMR_SWAP_A_LOCK_REFUND in bid.txns:
@@ -662,28 +796,78 @@ def describeBid(
     return data
 
 
+ADS_PROGRESS_STEP = {
+    BidStates.BID_ACCEPTED: 1,
+    BidStates.XMR_SWAP_MSG_SCRIPT_LOCK_TX_SIGS: 1,
+    BidStates.XMR_SWAP_MSG_SCRIPT_LOCK_SPEND_TX: 1,
+    BidStates.XMR_SWAP_HAVE_SCRIPT_COIN_SPEND_TX: 1,
+    BidStates.XMR_SWAP_SCRIPT_COIN_LOCKED: 2,
+    BidStates.XMR_SWAP_NOSCRIPT_COIN_LOCKED: 4,
+    BidStates.XMR_SWAP_LOCK_RELEASED: 5,
+    BidStates.XMR_SWAP_SCRIPT_TX_REDEEMED: 6,
+    BidStates.XMR_SWAP_NOSCRIPT_TX_REDEEMED: 6,
+    BidStates.SWAP_COMPLETED: 7,
+}
+
+
+def stateEntries(states: bytes):
+    """(state, timestamp) for each 12-byte entry of a states log."""
+    for i in range(len(states) // 12):
+        yield struct.unpack_from("<iq", states, i * 12)
+
+
+def describeAdsProgress(bid, swap, leader: str, follower: str):
+    labels = (
+        "Bid sent",
+        "Accepted",
+        f"{leader} locked",
+        f"{follower} lock sent",
+        f"{follower} lock confirmed",
+        f"{leader} lock released",
+        f"{leader} claimed",
+        "Complete",
+    )
+    reached_at = {0: bid.created_at}
+    for state, ts in stateEntries(bid.states):
+        step = ADS_PROGRESS_STEP.get(state)
+        if step is not None:
+            reached_at.setdefault(step, ts)
+    reached = max(reached_at)
+    if swap is not None and swap.b_lock_tx_id is not None:
+        reached = max(reached, 3)
+
+    failed = bid.state != BidStates.SWAP_COMPLETED and (
+        isFailingBidState(bid.state)
+        or isErrorBidState(bid.state)
+        or bid.state in inactive_states
+    )
+    steps = []
+    for i, label in enumerate(labels):
+        if i <= reached:
+            status = "done"
+        elif i == reached + 1 and not failed:
+            status = "current"
+        else:
+            status = "todo"
+        steps.append({"label": label, "status": status, "at": reached_at.get(i)})
+    if failed:
+        steps[-1] = {
+            "label": strBidState(bid.state),
+            "status": "fail",
+            "at": getLastStateTimestamp(bid),
+        }
+    return steps
+
+
 def listOldBidStates(bid):
-    old_states = []
-    num_states = len(bid.states) // 12
-    for i in range(num_states):
-        up = struct.unpack_from("<iq", bid.states[i * 12 : (i + 1) * 12])
-        old_states.append((up[1], "Bid " + strBidState(up[0])))
-    if bid.initiate_tx and bid.initiate_tx.states is not None:
-        num_states = len(bid.initiate_tx.states) // 12
-        for i in range(num_states):
-            up = struct.unpack_from(
-                "<iq", bid.initiate_tx.states[i * 12 : (i + 1) * 12]
-            )
-            if up[0] != TxStates.TX_NONE:
-                old_states.append((up[1], "ITX " + strTxState(up[0])))
-    if bid.participate_tx and bid.participate_tx.states is not None:
-        num_states = len(bid.participate_tx.states) // 12
-        for i in range(num_states):
-            up = struct.unpack_from(
-                "<iq", bid.participate_tx.states[i * 12 : (i + 1) * 12]
-            )
-            if up[0] != TxStates.TX_NONE:
-                old_states.append((up[1], "PTX " + strTxState(up[0])))
+    old_states = [
+        (ts, "Bid " + strBidState(state)) for state, ts in stateEntries(bid.states)
+    ]
+    for prefix, tx in (("ITX", bid.initiate_tx), ("PTX", bid.participate_tx)):
+        if tx and tx.states is not None:
+            for state, ts in stateEntries(tx.states):
+                if state != TxStates.TX_NONE:
+                    old_states.append((ts, prefix + " " + strTxState(state)))
     if len(old_states) > 0:
         old_states.sort(key=lambda x: x[0])
     return old_states
@@ -717,7 +901,7 @@ def listAvailableCoins(swap_client, with_variants=True, split_from=False):
     for k, v in swap_client.coin_clients.items():
         if k not in chainparams:
             continue
-        if v["connection_type"] in ("rpc", "electrum"):
+        if v["connection_type"] in ("rpc", "electrum", "web3"):
             coins.append((int(k), getCoinName(k)))
             if split_from:
                 coins_from.append(coins[-1])
@@ -744,7 +928,7 @@ def listAvailableCoinsWithBalances(swap_client, with_variants=True, split_from=F
     for k, v in swap_client.coin_clients.items():
         if k not in chainparams:
             continue
-        if v["connection_type"] in ("rpc", "electrum"):
+        if v["connection_type"] in ("rpc", "electrum", "web3"):
 
             balance = "0.0"
             if k in wallets:

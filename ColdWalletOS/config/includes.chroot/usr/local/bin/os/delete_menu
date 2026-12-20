@@ -37,32 +37,33 @@ VAULT_BASE="/mnt/vault"
 SALLY_BASE="/mnt/sallyport"
 
 # ---------------------------------------------------------
-#  SCAN FOR WALLETS
+#  SCAN FOR WALLETS (BITCOIN, ETHEREUM, USDC, MONERO)
 # ---------------------------------------------------------
 MENU_OPTIONS=()
 
-for coin in bitcoin litecoin dogecoin ethers monero; do
-    if [ -d "$VAULT_BASE/$coin" ]; then
-        while IFS= read -r dir; do
-            FULL_ADDR=$(basename "$dir")
-            
-            # --- FILTER OUT SYSTEM FOLDERS ---
-            case "$FULL_ADDR" in
-                "blocks"|"chainstate"|"database"|"wallets"|"indexes"|"backups") continue ;;
-            esac
-            
-            # Shortening logic
-            if [ ${#FULL_ADDR} -gt 15 ]; then
-                SHORT_ADDR="${FULL_ADDR:0:6}...${FULL_ADDR: -6}"
-            else
-                SHORT_ADDR="$FULL_ADDR"
-            fi
-            
-            # Tag (Hidden) | Item (Visible)
-            MENU_OPTIONS+=("$coin/$FULL_ADDR" "[$coin] $SHORT_ADDR")
-            
-        done < <(find "$VAULT_BASE/$coin" -mindepth 1 -maxdepth 1 -type d)
-    fi
+for coin in bitcoin ethereum usdc monero; do
+    coin_dir="$VAULT_BASE/$coin"
+    [ -d "$coin_dir" ] || continue
+
+    while IFS= read -r -d '' dir; do
+        FULL_ADDR=$(basename "$dir")
+
+        # --- FILTER OUT SYSTEM FOLDERS ---
+        case "$FULL_ADDR" in
+            "blocks"|"chainstate"|"database"|"wallets"|"indexes"|"backups") continue ;;
+        esac
+
+        # Shortening logic
+        if [ ${#FULL_ADDR} -gt 15 ]; then
+            SHORT_ADDR="${FULL_ADDR:0:6}...${FULL_ADDR: -6}"
+        else
+            SHORT_ADDR="$FULL_ADDR"
+        fi
+
+        # Tag (Hidden) | Item (Visible)
+        MENU_OPTIONS+=("$coin/$FULL_ADDR" "[$coin] $SHORT_ADDR")
+
+    done < <(find "$coin_dir" -mindepth 1 -maxdepth 1 \( -type d -o -type l \) -print0 2>/dev/null)
 done
 
 # ---------------------------------------------------------
@@ -98,13 +99,10 @@ WALLET_ADDR=$(echo "$CHOICE" | cut -d'/' -f2)
 DISPLAY_ADDR="${WALLET_ADDR:0:6}...${WALLET_ADDR: -6}"
 
 if whiptail --title " CONFIRM DELETION " --fb --yesno "Are you sure you want to delete:\n\n$DISPLAY_ADDR ($COIN_TYPE)\n\nThis will nuke keys AND watch-only info." 12 50; then
-    
+
     sudo rm -rf "$VAULT_BASE/$COIN_TYPE/$WALLET_ADDR"
-    
-    SALLY_COIN="$COIN_TYPE"
-    [ "$COIN_TYPE" == "ethers" ] && SALLY_COIN="ethereum"
-    sudo rm -rf "$SALLY_BASE/watch_$SALLY_COIN/$WALLET_ADDR"
-    
+    sudo rm -rf "$SALLY_BASE/watch_$COIN_TYPE/$WALLET_ADDR"
+
     sync
     whiptail --title " Success " --fb --msgbox "Wallet wiped and synced." 10 50
 fi

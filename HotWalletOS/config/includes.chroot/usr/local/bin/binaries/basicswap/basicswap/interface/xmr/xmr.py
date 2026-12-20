@@ -36,7 +36,7 @@ from basicswap.util import (
     ChainNotSyncedError,
     TemporaryError,
 )
-from basicswap.util.network import is_private_ip_address
+from basicswap.util.network import RPC_DEADLINE_ERROR, is_private_ip_address
 from basicswap.rpc_xmr import make_xmr_rpc_func, make_xmr_rpc2_func
 from basicswap.chainparams import Coins
 from basicswap.interface.xmr.chainparams import XMR_COIN
@@ -236,8 +236,9 @@ class XMRInterface(CoinInterface):
                     == self._cached_main_wallet_address
                 ):
                     return
-            except Exception:
-                pass
+            except Exception as e:
+                if self.is_transient_error(e):
+                    raise
 
         self._openWallet(filename)
 
@@ -321,8 +322,9 @@ class XMRInterface(CoinInterface):
                 self.openWallet(self._wallet_filename)
                 # TODO: Check address
                 return  # Wallet exists
-            except Exception as e:  # noqa: F841
-                pass
+            except Exception as e:
+                if self.is_transient_error(e):
+                    raise
 
             Kbv = self.getPubkey(key_view)
             Kbs = self.getPubkey(key_spend)
@@ -387,7 +389,11 @@ class XMRInterface(CoinInterface):
                 get_height = self.rpc2("get_height", timeout=self._rpctimeout)
                 return get_height if full_output else get_height["height"]
             except Exception as e:
-                if i < self._num_chaininfo_retries - 1 and self.is_transient_error(e):
+                if (
+                    i < self._num_chaininfo_retries - 1
+                    and self.is_transient_error(e)
+                    and RPC_DEADLINE_ERROR not in str(e)
+                ):
                     time.sleep(self._chaininfo_retry_delay)
                     continue
                 raise
@@ -405,6 +411,12 @@ class XMRInterface(CoinInterface):
             return False
         self._chain_synced_until = time.monotonic() + CHAIN_SYNCED_CACHE_SECONDS
         return True
+
+    def ensureWalletSynced(self) -> None:
+        with self._mx_wallet:
+            self.openWallet(self._wallet_filename)
+            if not self.isChainSynced():
+                raise TemporaryError(f"{self.coin_name()} wallet is syncing")
 
     def getWalletInfo(self):
         with self._mx_wallet:
@@ -516,7 +528,9 @@ class XMRInterface(CoinInterface):
         pk_spend = self.getPubkey(key_spend)
         return xmr_util.encode_address(pk_view, pk_spend, self._addr_prefix)
 
-    def verifyKey(self, k: int) -> bool:
+    def verifyKey(self, k: bytes) -> bool:
+        if len(k) != 32:
+            return False
         i = b2i(k)
         return i < ed25519_l and i > 8
 
@@ -563,6 +577,15 @@ class XMRInterface(CoinInterface):
                     return tx_hash, paid
         return None
 
+    def findPendingBLockTx(self, kbv: bytes, Kbs: bytes):
+        """Txid of a send from our wallet to the joint address, mined or not."""
+        with self._mx_wallet:
+            self.openWallet(self._wallet_filename)
+            in_flight = self.findPendingLockTx(
+                {self.encodeSharedAddress(self.getPubkey(kbv), Kbs)}
+            )
+        return None if in_flight is None else in_flight[0]
+
     def publishBLockTx(
         self,
         kbv: bytes,
@@ -570,7 +593,7 @@ class XMRInterface(CoinInterface):
         output_amount: int,
         feerate: int,
         unlock_time: int = 0,
-    ) -> bytes:
+    ) -> tuple[bytes, int | None]:
         with self._mx_wallet:
             self.openWallet(self._wallet_filename)
             self._log.debug(f"Refreshing {self.coin_name()} wallet")
@@ -581,7 +604,7 @@ class XMRInterface(CoinInterface):
 
             in_flight = self.findPendingLockTx({shared_addr})
             if in_flight is not None:
-                return in_flight[0]
+                return in_flight[0], None
 
             params = {
                 "destinations": [{"amount": output_amount, "address": shared_addr}],
@@ -597,7 +620,7 @@ class XMRInterface(CoinInterface):
                 )
             )
             tx_hash: bytes = bytes.fromhex(rv["tx_hash"])
-            return tx_hash
+            return tx_hash, None
 
     def max_batched_lock_outputs(self) -> int:
         # Monero caps a tx at 16 outputs (BULLETPROOF_MAX_OUTPUTS); one is change.

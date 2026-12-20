@@ -80,15 +80,17 @@ def isValidSignature(result) -> bool:
 
 def havePubkey(gpg, key_id: str) -> bool:
     for key in gpg.list_keys():
-        if key["fingerprint"] == key_id:
+        if key["fingerprint"] == key_id or any(
+            subkey[2] == key_id for subkey in key["subkeys"]
+        ):
             return True
     return False
 
 
 def ensurePubkey(gpg, ctx, signing_key_name, signers, pubkey_filename, pubkeyurls):
-    for fingerprint in signers[signing_key_name]:
-        if havePubkey(gpg, fingerprint):
-            return
+    # A keyring holding an older copy of the key lacks the subkeys added since
+    if all(havePubkey(gpg, fp) for fp in signers[signing_key_name]):
+        return
     ctx.import_pubkey(gpg, pubkey_filename, pubkeyurls)
 
 
@@ -130,6 +132,12 @@ def readClearsigned(assert_path: str) -> tuple:
     start = marks.index(begin)
     text_start = marks.index(b"", start) + 1
     sig_start = marks.index(b"-----BEGIN PGP SIGNATURE-----", text_start)
+    for line in lines[text_start:sig_start]:
+        # GnuPG ends the signed text at an unescaped dash line, so what follows isn't signed
+        if line.startswith(b"-") and not line.startswith(b"- "):
+            raise ValueError(
+                f"Unescaped dash line in the signed text of {assert_path}."
+            )
     end = marks.index(b"-----END PGP SIGNATURE-----", sig_start) + 1
     return b"".join(lines[start:end]), b"".join(lines[text_start:sig_start])
 

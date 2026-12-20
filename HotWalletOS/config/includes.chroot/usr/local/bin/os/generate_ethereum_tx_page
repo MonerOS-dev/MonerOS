@@ -1,0 +1,426 @@
+#!/bin/bash
+
+WATCH_DIR="/mnt/sallyport/watch_ethereum"
+WEB_DIR="/var/www/html"
+SINGLE_ADDR=$1
+
+generate_page() {
+    local ADDRESS=$1
+    local TARGET_FILE="${WEB_DIR}/${ADDRESS}.php"
+    
+    local QR_FILE="${WEB_DIR}/${ADDRESS}.png"
+    if command -v qrencode &> /dev/null; then
+        qrencode -s 12 -o "$QR_FILE" "${ADDRESS}"
+        chown www-data:www-data "$QR_FILE"
+        chmod 644 "$QR_FILE"
+    fi
+    
+    echo "Generating page for: $ADDRESS"
+
+    cat <<'EOF' > "$TARGET_FILE"
+<?php
+$address = "REPLACE_ME_ADDRESS";
+$message = "";
+$status_class = "";
+$show_overwrite_warning = false;
+
+// Form retention variables for the overwrite screen
+$form_data = [
+    'destination' => '',
+    'amount' => '',
+    'tip_percent' => '0.40',
+    'password' => ''
+];
+
+// Path to the confirmed balance file
+$balance_file = "/var/www/backend/Ethereum/{$address}_balance.txt";
+$confirmed_balance = "0.00000000";
+
+if (file_exists($balance_file)) {
+    $confirmed_balance = trim(file_get_contents($balance_file));
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $dest = $_POST['destination'] ?? '';
+    $amount = strtolower($_POST['amount'] ?? '');
+    $tip_percent = $_POST['tip_percent'] ?? '0.40'; 
+    $input_pass = $_POST['password'] ?? '';
+    $confirm_overwrite = $_POST['confirm_overwrite'] ?? '0';
+
+    // Save for form re-submission in case warning triggers
+    $form_data = [
+        'destination' => $dest,
+        'amount' => $amount,
+        'tip_percent' => $tip_percent,
+        'password' => $input_pass
+    ];
+
+    // Scan the target directory for pre-existing unsigned Ethereum transactions
+    $target_dir = "/mnt/sallyport/watch_ethereum/{$address}/";
+    $has_existing_tx = false;
+    
+    if (is_dir($target_dir) && ($files = @scandir($target_dir)) !== false) {
+        foreach ($files as $file) {
+            if (strpos($file, 'unsigned_tx') !== false) {
+                $has_existing_tx = true;
+                break;
+            }
+        }
+    }
+
+    // Check conditions: If a file exists AND user has NOT clicked "Overwrite"
+    if ($has_existing_tx && $confirm_overwrite !== '1') {
+        $show_overwrite_warning = true;
+    } else {
+        // Proceed directly to execution. 
+        // The backend transfer_ethereum script will handle the defensive cleanup natively via sudo.
+        $cmd = "sudo /usr/bin/bash /usr/local/bin/os/transfer_ethereum " . 
+                escapeshellarg($address) . " " . 
+                escapeshellarg($dest) . " " . 
+                escapeshellarg($amount) . " " . 
+                escapeshellarg($tip_percent) . " " . 
+                escapeshellarg($input_pass);
+                
+        $output = shell_exec($cmd . " 2>&1");
+        $message = trim($output);
+        
+        if (strpos($message, 'SUCCESS') !== false || strpos($message, 'Transfer Address') !== false) {
+            $status_class = "success";
+        } else {
+            $status_class = "error";
+        }
+    }
+}
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MonerOS - ETH Transfer</title>
+    <style>
+        :root {
+            --silver-light: #e0e0e0;
+            --silver-mid: #C0C0C0;
+            --silver-dark: #8e8e8e;
+            --matte-black: #0a0a0a;
+            --glow-green: #00ff41;
+            --monero-green: #008f11;
+        }
+
+        body {
+            background: radial-gradient(circle at center, #1c1c1c 0%, #000000 100%);
+            background-attachment: fixed;
+            color: var(--silver-mid);
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            margin: 0;
+            padding: 20px 10px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 100vh;
+        }
+
+        h1 {
+            font-size: clamp(2.5rem, 10vw, 4rem); 
+            margin: 0;
+            letter-spacing: 8px;
+            color: var(--silver-light);
+            text-transform: none;
+            font-weight: 250;
+            text-shadow: 0 0 20px rgba(192, 192, 192, 0.2);
+            text-align: center;
+        }
+
+        .update-tag {
+            font-size: 0.8rem;
+            color: var(--silver-dark);
+            margin-bottom: 20px;
+            letter-spacing: 2px;
+            text-transform: uppercase;
+        }
+
+        .container {
+            background: linear-gradient(145deg, #1a1a1a, #050505);
+            border: 2px solid #444;
+            padding: 20px;
+            border-radius: 4px;
+            box-shadow: 0 20px 50px rgba(0,0,0,0.8);
+            position: relative;
+            overflow: hidden;
+            width: 100%;
+            max-width: 550px;
+            box-sizing: border-box;
+            margin-bottom: 20px;
+        }
+
+        .container::before {
+            content: "";
+            position: absolute;
+            top: 0; left: 0; right: 0;
+            height: 2px;
+            background: linear-gradient(to right, transparent, var(--silver-mid), transparent);
+        }
+
+        .form-group { 
+            margin-bottom: 15px;
+            width: 100%; 
+            text-align: left;
+        }
+        
+        label { 
+            display: block; 
+            margin-bottom: 8px;
+            color: var(--silver-dark); 
+            font-size: 0.7rem; 
+            text-transform: uppercase;
+            letter-spacing: 2px;
+            font-weight: bold;
+        }
+        
+        input, select {
+            width: 100%;
+            padding: 12px;
+            background: rgba(0, 0, 0, 0.6);
+            border: 2px solid #333;
+            color: var(--glow-green);
+            font-family: 'Roboto Mono', monospace;
+            box-sizing: border-box;
+            border-radius: 2px;
+            font-size: 0.95rem;
+        }
+        input[readonly] { 
+            color: var(--monero-green);
+            border-color: #333;
+            background: rgba(0, 0, 0, 0.8);
+        }
+        
+        pre {
+            background: #000;
+            color: var(--glow-green);
+            padding: 15px;
+            border: 2px solid #333;
+            overflow-x: auto;
+            white-space: pre-wrap;
+            font-size: 0.8rem;
+            font-family: 'Roboto Mono', monospace;
+        }
+
+        .btn-cmd {
+            display: block;
+            width: 100%;
+            padding: 14px;
+            background: #000;
+            text-decoration: none;
+            font-weight: bold;
+            letter-spacing: 2px;
+            transition: 0.3s;
+            text-transform: uppercase;
+            border: 2px solid #444;
+            text-align: center;
+            cursor: pointer;
+            box-sizing: border-box;
+        }
+
+        .btn-action { color: var(--silver-light); }
+        .btn-action:hover {
+            background: var(--silver-light);
+            color: #000;
+            border-color: var(--silver-light);
+        }
+
+        .btn-cancel {
+            color: #ff3333;
+            border-color: #444;
+            margin-top: 10px;
+        }
+        .btn-cancel:hover {
+            background: #ff3333;
+            color: #fff;
+            border-color: #ff3333;
+        }
+
+        .btn-sign {
+            color: var(--glow-green);
+            border-color: var(--glow-green);
+            margin-top: 10px;
+        }
+        .btn-sign:hover {
+            background: var(--glow-green);
+            color: #000;
+        }
+
+        .btn-undo {
+            color: #ff3333;
+            border-color: #ff3333;
+            margin-top: 10px;
+        }
+        .btn-undo:hover {
+            background: #ff3333;
+            color: #fff;
+            border-color: #ff3333;
+        }
+        
+        select {
+            appearance: none;
+            -webkit-appearance: none;
+            -moz-appearance: none;
+            color: #008f11 !important; 
+            background: rgba(0, 0, 0, 0.8) !important;
+            border: 2px solid #333 !important;
+            border-radius: 2px;
+            padding: 12px;
+            width: 100%;
+            font-family: 'Roboto Mono', monospace;
+            font-size: 0.95rem;
+            background-image: url("data:image/svg+xml;charset=UTF-8,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238e8e8e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3e%3cpolyline points='6 9 12 15 18 9'%3e%3c/polyline%3e%3c/svg%3e");
+            background-repeat: no-repeat;
+            background-position: right 1rem center;
+            background-size: 1em;
+        }
+        
+        select option {
+            background-color: #0a0a0a !important;
+            color: #008f11 !important;
+        }
+
+        select:focus {
+            outline: none;
+            border-color: #444 !important;
+            box-shadow: none !important;
+        }
+
+        select:active, select:hover {
+            background-color: #050505 !important;
+        }
+        
+        .network-notice {
+            margin: 18px 0 12px;
+            padding: 10px 12px;
+            border: 1px solid #ffd400;
+            background: rgba(255, 212, 0, 0.08);
+            color: #ffd400;
+            font-family: 'Roboto Mono', monospace;
+            font-size: 0.75rem;
+            letter-spacing: 0.5px;
+            text-align: center;
+            border-radius: 2px;
+        }
+
+        .response { margin-top: 15px; padding: 15px; border: 2px solid; border-radius: 4px; }
+        .success { border-color: var(--glow-green); background: rgba(0, 255, 65, 0.05); }
+        .error { border-color: #ff3333; background: rgba(255, 0, 0, 0.05); color: #ff3333; }
+    </style>
+</head>
+<body>
+    <h1>MonerOS</h1>
+    <div class="update-tag">ETHEREUM TRANSFER</div>
+    
+    <div class="container">
+        
+        <?php if ($show_overwrite_warning): ?>
+            <div class="response error">
+                <p style="letter-spacing:1px; color: #ff3333; font-size: 0.75rem; font-weight: bold; margin-bottom: 10px;">PENDING TRANSACTION DETECTED:</p>
+                <p style="font-family: 'Roboto Mono', monospace; font-size: 0.85rem; color: #ff3333; margin-bottom: 15px;">
+                    An unsigned transaction file already exists in this wallet's directory. Creating a new transaction will replace it.
+                </p>
+            </div>
+            
+            <form method="POST" autocomplete="off" style="margin-top: 20px;">
+                <input type="hidden" name="destination" value="<?php echo htmlspecialchars($form_data['destination']); ?>">
+                <input type="hidden" name="amount" value="<?php echo htmlspecialchars($form_data['amount']); ?>">
+                <input type="hidden" name="tip_percent" value="<?php echo htmlspecialchars($form_data['tip_percent']); ?>">
+                <input type="hidden" name="password" value="<?php echo htmlspecialchars($form_data['password']); ?>">
+                <input type="hidden" name="confirm_overwrite" value="1">
+                
+                <button type="submit" class="btn-cmd btn-action" style="border-color: #ff3333; color: #fff; background: rgba(255,0,0,0.2);">OVERWRITE AND PROCEED</button>
+            </form>
+            <a href="index.php" class="btn-cmd btn-cancel">CANCEL AND GO BACK</a>
+        <?php elseif ($message): ?>
+            <?php 
+            $is_success = str_starts_with($message, "Transfer Address");
+            ?>
+            
+            <div class="response <?php echo $is_success ? 'success' : $status_class; ?>">
+                <?php if ($is_success): ?>
+                    <p style="letter-spacing:1px; color: var(--glow-green); font-size: 0.75rem; font-weight: bold; margin-bottom: 10px;">Unsigned Transaction Created</p>
+                    <pre><?php echo htmlspecialchars($message); ?></pre>
+                    <p style="font-size: 0.7rem; color: #ffffff; margin-top: 10px; text-transform: uppercase;">Unsigned Transaction Saved. Transfer to Offline device.</p>
+                <?php else: ?>
+                    <p style="font-family: 'Roboto Mono', monospace; font-size: 0.85rem;"><?php echo nl2br(htmlspecialchars($message)); ?></p>
+                <?php endif; ?>
+            </div>
+            
+            <?php if ($is_success): ?>
+                <form action="undo_eth.php" method="POST" style="margin-top: 10px;">
+                    <input type="hidden" name="address" value="<?php echo htmlspecialchars($address); ?>">
+                    <button type="submit" class="btn-cmd btn-undo">UNDO TRANSACTION</button>
+                </form>
+                
+                <a href="shutdown.php" class="btn-cmd btn-sign">SHUTDOWN TO SIGN</a>
+            <?php else: ?>
+                <a href="index.php" class="btn-cmd btn-action" style="margin-top:20px;">RETURN TO DASHBOARD</a>
+            <?php endif; ?>
+        <?php else: ?>
+            <form method="POST" autocomplete="off">
+                <div class="form-group">
+                    <label>Transfer From Address (Read-Only)</label>
+                    <input type="text" value="<?php echo $address; ?>" readonly tabindex="-1">
+                </div>
+                <div class="form-group">
+                    <label>Transfer To Address</label>
+                    <input type="text" name="destination" placeholder="" autocomplete="off" required>
+                </div>
+                <div class="form-group">
+                    <label>Confirmed ETH Balance (Read-Only)</label>
+                    <input type="text" value="<?php echo htmlspecialchars($confirmed_balance); ?>" readonly tabindex="-1">
+                </div>
+                <div class="form-group">
+                    <label>Transfer Amount in ETH (or sweep_all)</label>
+                    <input type="text" name="amount" placeholder="" autocomplete="off" required>
+                </div>
+                <div class="form-group">
+                    <label>Development Contribution</label>
+                    <select name="tip_percent">
+                        <option value="1.00">1.00% (Transaction Amount * 0.0100)</option>
+                        <option value="0.75">0.75% (Transaction Amount * 0.0075)</option>
+                        <option value="0.50">0.50% (Transaction Amount * 0.0050)</option>
+                        <option value="0.25">0.25% (Transaction Amount * 0.0025)</option>
+                        <option value="0">0.00% (No Development Contribution)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Wallet Password</label>
+                    <input type="password" name="password" autocomplete="off" required>
+                </div>
+                <div class="network-notice">NOTICE: ONLY ETH MAINNET ADDRESSES ARE SUPPORTED.</div>
+                <button type="submit" class="btn-cmd btn-action">Create Unsigned ETH Transaction</button>
+            </form>
+            <a href="index.php" class="btn-cmd btn-cancel">Cancel and Go Back</a>
+            
+            <div style="text-align: center; margin-top: 20px; padding-top: 15px; border-top: 1px solid #333;">
+                <label style="display: block; margin-bottom: 8px; color: var(--silver-dark); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 2px; font-weight: bold;">Wallet Address</label>
+                <img src="<?php echo htmlspecialchars(basename($address) . ".png"); ?>" alt="Wallet QR Code" style="max-width: 160px; height: auto; border: 2px solid #333; background: #fff; padding: 5px; margin-bottom: 12px;">
+                <div style="width: 100%; padding: 12px; background: rgba(0, 0, 0, 0.8); border: 2px solid #333; color: var(--silver-mid); font-family: 'Roboto Mono', monospace; font-size: 0.95rem; border-radius: 2px; box-sizing: border-box; word-break: break-all; text-align: center;">
+                    <?php echo htmlspecialchars($address); ?>
+                </div>
+            </div>
+        <?php endif; ?>
+    </div>
+</body>
+</html>
+EOF
+
+    sed -i "s|REPLACE_ME_ADDRESS|$ADDRESS|g" "$TARGET_FILE"
+    chown www-data:www-data "$TARGET_FILE"
+    chmod 644 "$TARGET_FILE"
+}
+
+if [ -n "$SINGLE_ADDR" ]; then
+    generate_page "$SINGLE_ADDR"
+else
+    cd "$WATCH_DIR" || exit
+    for dir in */; do
+        generate_page "${dir%/}"
+    done
+fi

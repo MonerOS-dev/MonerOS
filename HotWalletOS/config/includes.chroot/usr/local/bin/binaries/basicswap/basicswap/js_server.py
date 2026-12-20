@@ -7,11 +7,13 @@
 
 import json
 import random
+import time
 import urllib.parse
 
 from .util import (
     LockedCoinError,
     ensure,
+    format_amount,
     toBool,
 )
 from .util.network import (
@@ -125,6 +127,8 @@ def js_coins(self, url_split, post_string, is_json) -> bytes:
         cc = swap_client.coin_clients[coin]
         coin_chainparams = chainparams[cc["coin"]]
         coin_active: bool = False if cc["connection_type"] == "none" else True
+        network_params = coin_chainparams[swap_client.chain]
+        decimal_places: int = coin_chainparams["decimal_places"]
         if coin == Coins.LTC_MWEB:
             coin_active = False
         entry = {
@@ -132,7 +136,16 @@ def js_coins(self, url_split, post_string, is_json) -> bytes:
             "ticker": coin_chainparams["ticker"],
             "name": getCoinName(coin),
             "active": coin_active,
-            "decimal_places": coin_chainparams["decimal_places"],
+            "decimal_places": decimal_places,
+            "min_amount": format_amount(
+                (
+                    swap_client.ci(coin).min_amount()
+                    if coin_active
+                    else network_params["min_amount"]
+                ),
+                decimal_places,
+            ),
+            "max_amount": format_amount(network_params["max_amount"], decimal_places),
         }
         if coin == Coins.PART_ANON:
             entry["variant"] = "Anon"
@@ -156,7 +169,7 @@ def js_walletbalances(self, url_split, post_string, is_json) -> bytes:
         for k, v in swap_client.coin_clients.items():
             if k not in chainparams:
                 continue
-            if v["connection_type"] in ("rpc", "electrum"):
+            if v["connection_type"] in ("rpc", "electrum", "web3"):
 
                 have_data = False
                 updating = False
@@ -193,19 +206,20 @@ def js_walletbalances(self, url_split, post_string, is_json) -> bytes:
                         if pending_amount > 0:
                             pending = ci.format_amount(pending_amount)
 
+                ci = swap_client.ci(k)
                 coin_entry = {
                     "id": int(k),
                     "name": getCoinName(k),
                     "balance": balance,
                     "pending": pending,
                     "ticker": chainparams[k]["ticker"],
+                    "symbol": ci.display_ticker(),
                     "connection_type": v["connection_type"],
                     "have_data": have_data,
                     "updating": updating,
                     "locked": locked,
                 }
 
-                ci = swap_client.ci(k)
                 if hasattr(ci, "getScanStatus"):
                     coin_entry["scan_status"] = ci.getScanStatus()
                 if hasattr(ci, "getElectrumServer"):
@@ -367,6 +381,16 @@ def js_wallets(self, url_split, post_string, is_json):
                 return bytes(
                     json.dumps({"txid": txid_hex, "address": new_addr}), "UTF-8"
                 )
+            elif cmd == "setaccount":
+                if coin_type not in swap_client.evm_contract_coins:
+                    raise ValueError("Invalid coin for command")
+                post_data = getFormData(post_string, is_json)
+                account = int(get_data_entry(post_data, "account"))
+                swap_client.editSettings(
+                    swap_client.coin_clients[coin_type]["name"], {"account": account}
+                )
+                swap_client.updateWalletsInfo(True, coin_type, wait_for_complete=True)
+                return bytes(json.dumps({"account": account}), "UTF-8")
             elif cmd == "reseed":
                 swap_client.reseedWallet(coin_type)
                 return bytes(json.dumps({"reseeded": True}), "UTF-8")
@@ -809,8 +833,6 @@ def js_bids_bulk(self, post_string: str, is_json: bool) -> bytes:
     addr_from = None
     if have_data_entry(post_data, "addr_from"):
         addr_from = get_data_entry(post_data, "addr_from")
-        if addr_from == "-1":
-            addr_from = None
 
     plan_id = None
     if have_data_entry(post_data, "plan_id"):
@@ -908,6 +930,13 @@ def js_bids(self, url_split, post_string: str, is_json: bool) -> bytes:
             if have_data_entry(post_data, "bypass_fee_checks"):
                 extra_options["bypass_fee_validation"] = toBool(
                     get_data_entry(post_data, "bypass_fee_checks")
+                )
+            if offer.swap_type == SwapTypes.EVM_XMR_SWAP and (
+                have_data_entry(post_data, "destination_address")
+                or have_data_entry(post_data, "destination_script")
+            ):
+                raise ValueError(
+                    "EVM swaps pay this wallet, a destination is not supported"
                 )
             if have_data_entry(post_data, "destination_address"):
                 if reverse_bid:
@@ -1150,7 +1179,13 @@ def js_rates(self, url_split, post_string, is_json) -> bytes:
     sc = self.server.swap_client
     coin_from = get_data_entry(post_data, "coin_from")
     coin_to = get_data_entry(post_data, "coin_to")
-    return bytes(json.dumps(sc.lookupRates(coin_from, coin_to)), "UTF-8")
+    max_age = get_data_entry_or(post_data, "max_age", None)
+    rates = (
+        sc.lookupRates(coin_from, coin_to)
+        if max_age is None
+        else sc.lookupRates(coin_from, coin_to, max_age=int(max_age), wait=True)
+    )
+    return bytes(json.dumps(rates), "UTF-8")
 
 
 def js_rates_list(self, url_split, query_string, is_json) -> bytes:
@@ -1213,18 +1248,30 @@ def js_offer_fee_estimate(self, url_split, post_string, is_json) -> bytes:
     ci_from = swap_client.ci(coin_from)
 
     rv = {"coin_from": ci_from.ticker(), "fee": None}
+    amount = get_data_entry_or(post_data, "amount", None)
     try:
-        reverse_bid: bool = swap_client.is_reverse_ads_bid(coin_from, coin_to)
-        conf_target = (
-            ci_from.getConfTarget() if coin_from not in (Coins.XMR, Coins.WOW) else 2
-        )
-        from_fee_override, fee_src = swap_client.getFeeRateForCoin(
-            coin_from, conf_target
+        if amount is not None and coin_from in swap_client.xmr_based_coins:
+            lock_tx_fee: int = ci_from.estLockTxsFee(ci_from.make_int(amount, r=1), 1)
+            rv["fee"] = ci_from.format_amount(lock_tx_fee)
+            rv["fee_src"] = "lock_tx"
+            return bytes(json.dumps(rv), "UTF-8")
+        if coin_from in swap_client.evm_contract_coins:
+            # fee is what each open swap holds back: its fees and refund reserve
+            gas_price: int = ci_from.rpc.gas_price()
+            swap_fee: int = ci_from.estSwapFee(gas_price=gas_price)
+            refund_reserve: int = ci_from.refundReserve(gas_price)
+            rv["swap_fee"] = ci_from.format_amount(swap_fee)
+            rv["refund_reserve"] = ci_from.format_amount(refund_reserve)
+            rv["fee"] = ci_from.format_amount(swap_fee + refund_reserve)
+            rv["fee_src"] = "gas_price"
+            return bytes(json.dumps(rv), "UTF-8")
+        from_fee_override, fee_src = swap_client.getOfferFeeRate(
+            coin_from, *swap_client.getOfferFeeDefaults(coin_from)
         )
         fee_rate_int = ci_from.make_int(from_fee_override, r=1)
         lock_spend_tx_fee: int = (
             ci_from.feeForVSize(fee_rate_int, ci_from.xmr_swap_b_lock_spend_tx_vsize())
-            if reverse_bid
+            if swap_client.is_coin_from_b_lock(coin_from, coin_to)
             else ci_from.estLockSpendFee(fee_rate_int)
         )
         rv["fee"] = ci_from.format_amount(lock_spend_tx_fee)
@@ -1821,6 +1868,56 @@ def js_active(self, url_split, post_string, is_json) -> bytes:
     return bytes(json.dumps(all_bids), "UTF-8")
 
 
+def _evmCoinFromPost(swap_client, post_data):
+    coin_name: str = get_data_entry(post_data, "coin")
+    coin = swap_client.getCoinIdFromName(coin_name)
+    ensure(coin in swap_client.evm_contract_coins, f"Not an EVM coin: {coin_name}")
+    return coin_name, coin
+
+
+def _testEvmNode(swap_client, coin, url: str) -> dict:
+    start = time.time()
+    try:
+        height: int = swap_client.ci(coin).testNode(url)
+    except Exception as e:
+        return {"reachable": False, "error": str(e)}
+    return {
+        "reachable": True,
+        "height": height,
+        "latency_ms": int((time.time() - start) * 1000),
+    }
+
+
+def js_testevmnode(self, url_split, post_string, is_json) -> bytes:
+    swap_client = self.server.swap_client
+    post_data = getFormData(post_string, is_json)
+    _, coin = _evmCoinFromPost(swap_client, post_data)
+    rv = _testEvmNode(swap_client, coin, get_data_entry(post_data, "url"))
+    return bytes(json.dumps(rv), "UTF-8")
+
+
+def js_saveevmnodes(self, url_split, post_string, is_json) -> bytes:
+    swap_client = self.server.swap_client
+    post_data = getFormData(post_string, is_json)
+    coin_name, _ = _evmCoinFromPost(swap_client, post_data)
+    swap_client.editSettings(
+        coin_name, {"rpc_nodes": get_data_entry(post_data, "nodes")}
+    )
+    return bytes(json.dumps({"success": True}), "UTF-8")
+
+
+def js_setevmnode(self, url_split, post_string, is_json) -> bytes:
+    swap_client = self.server.swap_client
+    post_data = getFormData(post_string, is_json)
+    coin_name, coin = _evmCoinFromPost(swap_client, post_data)
+    url: str = get_data_entry(post_data, "url")
+    rv = _testEvmNode(swap_client, coin, url)
+    if rv["reachable"]:
+        swap_client.editSettings(coin_name, {"rpc_url": url})
+        rv["success"] = True
+    return bytes(json.dumps(rv), "UTF-8")
+
+
 def js_coinprices(self, url_split, post_string, is_json) -> bytes:
     swap_client = self.server.swap_client
     post_data = {} if post_string == "" else getFormData(post_string, is_json)
@@ -1836,7 +1933,9 @@ def js_coinprices(self, url_split, post_string, is_json) -> bytes:
     match_input_key: bool = toBool(
         get_data_entry_or(post_data, "match_input_key", "true")
     )
-    ttl: int = int(get_data_entry_or(post_data, "ttl", 300))
+    ttl = get_data_entry_or(post_data, "ttl", None)
+    if toBool(get_data_entry_or(post_data, "refresh", "false")):
+        swap_client.requestPriceRefresh(wait=True)
 
     coins = get_data_entry(post_data, "coins")
     coins_list = coins.split(",")
@@ -1860,7 +1959,10 @@ def js_coinprices(self, url_split, post_string, is_json) -> bytes:
         input_id_map[coin_id] = coin
 
     coinprices = swap_client.lookupFiatRates(
-        coin_ids, currency_to=currency_to, rate_source=rate_source, saved_ttl=ttl
+        coin_ids,
+        currency_to=currency_to,
+        rate_source=rate_source,
+        saved_ttl=None if ttl is None else int(ttl),
     )
 
     rv = {}
@@ -2394,6 +2496,9 @@ endpoints = {
     "getcoinseed": js_getcoinseed,
     "setpassword": js_setpassword,
     "unlock": js_unlock,
+    "testevmnode": js_testevmnode,
+    "saveevmnodes": js_saveevmnodes,
+    "setevmnode": js_setevmnode,
     "lock": js_lock,
     "help": js_help,
     "logging": js_logging,

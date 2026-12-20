@@ -6,6 +6,7 @@
 # file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
 import os
+import copy
 import gzip
 import hmac
 import json
@@ -32,6 +33,7 @@ from . import __version__, GUI_VERSION, AMM_VERSION
 from . import config as cfg
 from .util import (
     BalanceError,
+    TemporaryError,
     LockedCoinError,
     dumpj,
     format_timestamp,
@@ -79,7 +81,7 @@ from .ui.page_tor import page_tor, get_tor_established_state
 from .ui.page_wallet import page_wallets, page_wallet
 from .ui.page_settings import page_settings
 from .ui.page_encryption import page_changepassword, page_unlock, page_lock
-from .ui.page_identity import page_identity
+from .ui.page_identity import page_identities, page_identity
 from .ui.page_smsgaddresses import page_smsgaddresses
 from .ui.page_debug import page_debug
 
@@ -92,6 +94,7 @@ MAX_HTTP_HANDLERS = 256
 HTTP_SOCKET_TIMEOUT = 300
 POST_BODY_TIMEOUT = 60
 HEADER_TIMEOUT = 30
+MAX_HEADER_BYTES = 64 * 1024
 
 env = Environment(
     loader=PackageLoader("basicswap", "templates"),
@@ -217,6 +220,7 @@ AMM_API_REQUESTS = frozenset(
         ("POST", "rates"),
         ("POST", "offerfeeestimate"),
         ("POST", "validateamount"),
+        ("POST", "smsgaddresses/new"),
     }
 )
 
@@ -253,6 +257,22 @@ def json_requires_post(url_split) -> bool:
     return False
 
 
+class _HeaderBudget:
+    def __init__(self, fp, budget: int):
+        self._fp = fp
+        self._left = budget
+
+    def readline(self, size=-1):
+        line = self._fp.readline(size)
+        self._left -= len(line)
+        if self._left < 0:
+            raise http.client.HTTPException(f"Headers over {MAX_HEADER_BYTES} bytes")
+        return line
+
+    def __getattr__(self, name):
+        return getattr(self._fp, name)
+
+
 class HttpHandler(BaseHTTPRequestHandler):
     timeout = HTTP_SOCKET_TIMEOUT
 
@@ -268,9 +288,12 @@ class HttpHandler(BaseHTTPRequestHandler):
             self._header_timer.cancel()
 
     def parse_request(self) -> bool:
+        rfile = self.rfile
+        self.rfile = _HeaderBudget(rfile, MAX_HEADER_BYTES)
         try:
             return super().parse_request()
         finally:
+            self.rfile = rfile
             self._header_timer.cancel()
 
     def basic_auth(self) -> str | None:
@@ -569,6 +592,13 @@ class HttpHandler(BaseHTTPRequestHandler):
         else:
             args_dict["current_status"] = "unknown"
             args_dict["amm_active_count"] = 0
+            if "summary" in args_dict:
+                # The pages exempt from login (404, error, info) render the header too
+                summary = copy.copy(args_dict["summary"])
+                for key in summary:
+                    if key.startswith("num_"):
+                        summary[key] = 0
+                args_dict["summary"] = summary
 
         if "messages" in args_dict:
             messages_with_ids = []
@@ -1185,7 +1215,7 @@ class HttpHandler(BaseHTTPRequestHandler):
                     swap_client.log.warning(clean_msg)
                     response = js_error(self, clean_msg)
                 else:
-                    if isinstance(ex, BalanceError):
+                    if isinstance(ex, (BalanceError, TemporaryError)):
                         # Suppress traceback
                         method: str = url_split[2] if len(url_split) > 2 else "unknown"
                         swap_client.log.error(f"js method: {method} failed - {ex}")
@@ -1365,6 +1395,8 @@ class HttpHandler(BaseHTTPRequestHandler):
                     return page_smsgaddresses(self, url_split, post_string)
                 if page == "identity":
                     return page_identity(self, url_split, post_string)
+                if page == "identities":
+                    return page_identities(self, url_split, post_string)
                 if page == "tor":
                     return page_tor(self, url_split, post_string)
                 if page == "automation":

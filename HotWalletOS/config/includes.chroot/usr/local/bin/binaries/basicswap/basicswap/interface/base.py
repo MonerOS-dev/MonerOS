@@ -84,6 +84,7 @@ class CoinInterface:
             swap_client.getBaseAltruistic() if swap_client else DEFAULT_ALTRUISTIC
         )
         self._altruistic = coin_settings.get("altruistic", base_altruistic)
+        self._min_amount_setting = coin_settings.get("min_amount")
         self._core_version = None  # Set in getDaemonVersion()
 
     def interface_type(self) -> int:
@@ -169,7 +170,14 @@ class CoinInterface:
         ticker = chainparams[self.coin_type()]["ticker"]
         return ticker
 
+    def display_ticker(self) -> str:
+        return chainparams[self.coin_type()].get(
+            "display_ticker", self.ticker_mainnet()
+        )
+
     def min_amount(self) -> int:
+        if self._min_amount_setting is not None:
+            return self.make_int(self._min_amount_setting)
         return chainparams[self.coin_type()][self._network]["min_amount"]
 
     def max_amount(self) -> int:
@@ -206,6 +214,8 @@ class CoinInterface:
         if "not enough unlocked money" in str_error:
             return True
         if "no unlocked balance" in str_error:
+            return True
+        if "tx not possible" in str_error:
             return True
         if "transaction was rejected by daemon" in str_error:
             return True

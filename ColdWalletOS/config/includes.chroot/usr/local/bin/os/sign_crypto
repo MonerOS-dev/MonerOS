@@ -41,5 +41,11 @@ sudo /usr/local/bin/os/sign_monero
 # Sign Bitcoin
 sudo /usr/local/bin/os/sign_bitcoin
 
+# Sign Ethereum
+sudo /usr/local/bin/os/sign_ethereum
+
+# Sign USDC
+sudo /usr/local/bin/os/sign_usdc
+
 msg "Signing complete. Return to menu."
 exec /usr/local/bin/os/main_menu

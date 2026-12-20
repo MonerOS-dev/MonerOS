@@ -3,7 +3,7 @@
 # --- Configuration ---
 WATCH_DIR="/mnt/sallyport/watch_bitcoin"
 CONFIG_FILE="/home/user/password.cfg"
-TIP_ADDRESS="bc1qp8sleymjemqs55ke4e8kk6wenf5y53wezssw52"
+TIP_ADDRESS="bc1qs3wy8ckg08tpemcy5gjw480nqtll4a6z7ahj3w"
 ELECTRUM_PATH="/usr/local/bin/electrum"
 
 # Arguments

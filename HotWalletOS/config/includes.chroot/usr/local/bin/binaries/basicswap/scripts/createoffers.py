@@ -17,6 +17,7 @@ Create offers
     "wallet_port_override": Used for testing.
     "prune_state_delay": Seconds between pruning old state data, set to 0 to disable pruning.
     "main_loop_delay": Seconds between main loop iterations.
+    "rate_max_age_seconds": Oldest oracle price in seconds the AMM uses (60-3600, default 120); older prices make the node fetch.
     "prune_state_after_seconds": Seconds to keep old state data for.
     "auth": Basicswap API auth string, e.g., "admin:password". Ignored if client auth is not enabled.
     "offers": [
@@ -28,12 +29,12 @@ Create offers
             "minrate": Rate below which the offer won't drop.
             "ratetweakpercent": modify the offer rate from the fetched value, can be negative.
             "amount_variable": bool, bidder can set a different amount
-            "address": Address offer is sent from, default will generate a new address per offer.
+            "address": Address offer is sent from. "static" (default) creates one address on the first post and saves it to the template, "auto" generates a new address per offer.
             "min_coin_from_amt": Won't generate offers if the wallet would drop below min_coin_from_amt.
             "offer_valid_seconds": Seconds that the generated offers will be valid for.
             "automation_strategy": Auto accept bids setting - "accept_all", "accept_known", or "none" (default: "accept_all")
             "adjust_rates_based_on_market": Per-offer setting to adjust rates based on existing market offers (default: false)
-            "amount_step": REQUIRED - Offer size increment for privacy. Must be between 0.001 and "amount".
+            "amount_step": REQUIRED - Offer size increment for privacy. Must be between coin_from's minimum amount and "amount".
                           This prevents revealing exact wallet balance by creating stepped offers.
                           Example: 150 LTC balance, 100 LTC offer, 5 LTC increment, 76 LTC min balance = creates 70 LTC offer.
                           Without this, partial fills would reveal your exact remaining balance.
@@ -43,6 +44,7 @@ Create offers
             "swap_type": Type of swap, defaults to "adaptor_sig"
             "lock_hours": Contract lock period in hours. One of 4, 8, 12 or 24 (default: 24).
             "min_swap_amount": Sets "amt_bid_min" on the offer, minimum purchase quantity when offer amount is variable.
+            "revoke_drift_percent": Revoke and repost a live offer when its rate differs from the current template rate by more than this percent (minimum 0.5), 0 disables (default: the larger of "ratetweakpercent" and 1, or 0 for "static", "only" and "minrate" rate modes).
         },
         ...
     ],
@@ -86,7 +88,7 @@ import urllib.error
 import base64
 from urllib.request import urlopen
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 
 delay_event = threading.Event()
 shutdown_in_progress = False
@@ -116,12 +118,12 @@ def get_wallet_info(coin_ticker):
     return _wallet_info_cache[coin_ticker]
 
 
-def get_fee_reserve(coin_from_id, coin_to_id, multiplier):
-    key = (coin_from_id, coin_to_id)
+def get_fee_reserve(coin_from_id, coin_to_id, amount, multiplier):
+    key = (coin_from_id, coin_to_id, amount)
     if key not in _fee_reserve_cache:
         est = read_json_api(
             "offerfeeestimate",
-            {"coin_from": coin_from_id, "coin_to": coin_to_id},
+            {"coin_from": coin_from_id, "coin_to": coin_to_id, "amount": amount},
         )
         fee = est.get("fee") if isinstance(est, dict) else None
         _fee_reserve_cache[key] = None if fee is None else float(fee) * multiplier
@@ -134,6 +136,7 @@ DEFAULT_STATE_FILE: str = "createoffers_state.json"
 # Contract lock period options offered in the AMM GUI, in hours.
 VALID_LOCK_HOURS: tuple = (4, 8, 12, 24)
 DEFAULT_LOCK_HOURS: int = 24
+MIN_REVOKE_DRIFT_PERCENT: float = 0.5
 
 MIN_BUDGET_DELTA: float = 1e-8
 
@@ -280,10 +283,15 @@ def findCoin(coin: str, known_coins) -> str:
     return coin
 
 
+def coinMinAmount(coin_name: str) -> float:
+    if coin_name not in coins_map:
+        raise ValueError(f"Unknown coin {coin_name}")
+    return float(coins_map[coin_name]["min_amount"])
+
+
 def readConfig(args, known_coins):
     config_path: str = args.configfile
     num_changes: int = 0
-    min_swap_size = 0.001
 
     with open(config_path) as fs:
         config = json.load(fs)
@@ -345,6 +353,15 @@ def readConfig(args, known_coins):
             num_changes += 1
         elif offer_template["enabled"] is not True:
             continue
+        try:
+            offer_template["coin_from"] = findCoin(
+                offer_template["coin_from"], known_coins
+            )
+            offer_template["coin_to"] = findCoin(offer_template["coin_to"], known_coins)
+            min_swap_size = coinMinAmount(offer_template["coin_from"])
+        except ValueError as e:
+            print(f"Skipping offer template {offer_template['name']}: {e}")
+            continue
         if "amount" not in offer_template:
             offer_template["amount"] = 0
             print(f"{offer_template['name']} Offer amount missing. Skipping offer")
@@ -400,12 +417,23 @@ def readConfig(args, known_coins):
             offer_template["min_coin_from_amt"] = 0
             num_changes += 1
         if "address" not in offer_template:
-            print("Setting address to auto for offer", offer_template["name"])
-            offer_template["address"] = "auto"
+            print("Setting address to static for offer", offer_template["name"])
+            offer_template["address"] = "static"
             num_changes += 1
         if "ratetweakpercent" not in offer_template:
             print("Setting ratetweakpercent to 0 for offer", offer_template["name"])
             offer_template["ratetweakpercent"] = 0
+            num_changes += 1
+        revoke_drift_percent = offer_template.get("revoke_drift_percent")
+        if (
+            revoke_drift_percent is not None
+            and 0 < float(revoke_drift_percent) < MIN_REVOKE_DRIFT_PERCENT
+        ):
+            print(
+                f"Setting revoke_drift_percent to {MIN_REVOKE_DRIFT_PERCENT} for offer",
+                offer_template["name"],
+            )
+            offer_template["revoke_drift_percent"] = MIN_REVOKE_DRIFT_PERCENT
             num_changes += 1
         if "amount_variable" not in offer_template:
             print("Setting amount_variable to True for offer", offer_template["name"])
@@ -440,17 +468,6 @@ def readConfig(args, known_coins):
             )
             offer_template["lock_hours"] = DEFAULT_LOCK_HOURS
             num_changes += 1
-
-        if offer_template.get("enabled", True) is False:
-            continue
-        try:
-            offer_template["coin_from"] = findCoin(
-                offer_template["coin_from"], known_coins
-            )
-            offer_template["coin_to"] = findCoin(offer_template["coin_to"], known_coins)
-        except ValueError as e:
-            print(f"Skipping offer template {offer_template['name']}: {e}")
-            continue
     config["num_enabled_offers"] = num_enabled
 
     bid_templates = config["bids"]
@@ -482,10 +499,6 @@ def readConfig(args, known_coins):
             num_changes += 1
         bid_ids_map[bid_template["id"]] = bid_template
 
-        if bid_template.get("min_swap_amount", 0.0) < min_swap_size:
-            print("Setting min_swap_amount for bid template", bid_template["name"])
-            bid_template["min_swap_amount"] = min_swap_size
-
         if "address" not in bid_template:
             print("Setting address to auto for bid", bid_template["name"])
             bid_template["address"] = "auto"
@@ -506,9 +519,13 @@ def readConfig(args, known_coins):
         try:
             bid_template["coin_from"] = findCoin(bid_template["coin_from"], known_coins)
             bid_template["coin_to"] = findCoin(bid_template["coin_to"], known_coins)
+            min_swap_size = coinMinAmount(bid_template["coin_from"])
         except ValueError as e:
             print(f"Skipping bid template {bid_template['name']}: {e}")
             continue
+        if bid_template.get("min_swap_amount", 0.0) < min_swap_size:
+            print("Setting min_swap_amount for bid template", bid_template["name"])
+            bid_template["min_swap_amount"] = min_swap_size
     config["num_enabled_bids"] = num_enabled
 
     config["main_loop_delay"] = config.get("main_loop_delay", 60)
@@ -519,6 +536,15 @@ def readConfig(args, known_coins):
     if config["main_loop_delay"] > 1000:
         print("Setting main_loop_delay to 1000")
         config["main_loop_delay"] = 1000
+        num_changes += 1
+    config["rate_max_age_seconds"] = config.get("rate_max_age_seconds", 120)
+    if config["rate_max_age_seconds"] < 60:
+        print("Setting rate_max_age_seconds to 60")
+        config["rate_max_age_seconds"] = 60
+        num_changes += 1
+    if config["rate_max_age_seconds"] > 3600:
+        print("Setting rate_max_age_seconds to 3600")
+        config["rate_max_age_seconds"] = 3600
         num_changes += 1
     config["prune_state_delay"] = config.get("prune_state_delay", 120)
     config["fee_reserve_mult"] = config.get("fee_reserve_mult", 4)
@@ -541,11 +567,24 @@ def readConfig(args, known_coins):
         num_changes += 1
 
     if num_changes > 0:
-        shutil.copyfile(config_path, config_path + ".last")
-        with open(config_path, "w") as fp:
-            json.dump(config, fp, indent=4)
+        writeConfig(config_path, config)
 
     return config
+
+
+def writeConfig(config_path: str, config) -> None:
+    shutil.copyfile(config_path, config_path + ".last")
+    with open(config_path, "w") as fp:
+        json.dump(config, fp, indent=4)
+
+
+def saveTemplateAddress(config_path: str, template_id: str, address: str) -> None:
+    with open(config_path) as fs:
+        config = json.load(fs)
+    for offer_template in config["offers"]:
+        if offer_template.get("id") == template_id:
+            offer_template["address"] = address
+    writeConfig(config_path, config)
 
 
 def write_state(statefile, script_state):
@@ -601,7 +640,12 @@ def attempt_pre_offer_bids(
 
         # Calculate and execute bids
         total_filled = execute_bid_plan(
-            biddable_offers, offer_template, amount_to_offer, use_rate, debug
+            biddable_offers,
+            offer_template,
+            amount_to_offer,
+            use_rate,
+            float(coin_to_data["min_amount"]),
+            debug,
         )
 
         remaining_amount = max(0, amount_to_offer - total_filled)
@@ -651,7 +695,9 @@ def filter_biddable_offers(offers, offer_template, our_rate, debug=False):
     return filtered
 
 
-def execute_bid_plan(offers, offer_template, total_amount, our_rate, debug=False):
+def execute_bid_plan(
+    offers, offer_template, total_amount, our_rate, coin_min_amount, debug=False
+):
     """Calculate and execute optimal bid amounts"""
     max_bid_percentage = offer_template.get("max_bid_percentage", 50)
     max_bid_amount = total_amount * (max_bid_percentage / 100)
@@ -666,7 +712,7 @@ def execute_bid_plan(offers, offer_template, total_amount, our_rate, debug=False
         try:
             offer_amount = float(offer.get("amount_from", 0))
             offer_rate = float(offer["rate"])
-            min_bid_amount = offer_template.get("min_bid_amount", 0.001)
+            min_bid_amount = offer_template.get("min_bid_amount", coin_min_amount)
 
             # Calculate how much we can bid on this offer
             # We're buying coin_to, so we need to calculate based on their offer_amount
@@ -744,6 +790,332 @@ def should_bid_on_offer(offer, strategy):
     return False
 
 
+def get_adjust_rates_mode(offer_template, config) -> str:
+    if "adjust_rates_based_on_market" in offer_template:
+        value = offer_template["adjust_rates_based_on_market"]
+    else:
+        value = config.get("adjust_rates_based_on_market", False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def get_template_rate(offer_template, coin_from_data, coin_to_data, config, args):
+    coin_from_data_name = offer_template["coin_from"]
+
+    coin_from_id_for_rates = coin_from_data["id"]
+    coin_to_id_for_rates = coin_to_data["id"]
+
+    if (
+        "ticker" in coin_from_data
+        and coin_from_data["ticker"] == "PART"
+        and "variant" in coin_from_data
+    ):
+        coin_from_id_for_rates = 1  # PART coin ID
+        print(
+            f"Using base PART (ID: {coin_from_id_for_rates}) for rate lookup instead of {coin_from_data_name}"
+        )
+
+    if (
+        "ticker" in coin_to_data
+        and coin_to_data["ticker"] == "PART"
+        and "variant" in coin_to_data
+    ):
+        coin_to_id_for_rates = 1  # PART coin ID
+        print(
+            f"Using base PART (ID: {coin_to_id_for_rates}) for rate lookup instead of {coin_to_data['ticker']}"
+        )
+
+    is_part_to_part = False
+
+    if "ticker" in coin_from_data and "ticker" in coin_to_data:
+        if coin_from_data["ticker"] == "PART" and coin_to_data["ticker"] == "PART":
+            is_part_to_part = True
+
+    if coin_from_id_for_rates == 1 and coin_to_id_for_rates == 1:  # Both PART
+        is_part_to_part = True
+
+    adjust_rates_value = get_adjust_rates_mode(offer_template, config)
+
+    if args.debug:
+        print(f"Adjust rates mode for {offer_template['name']}: {adjust_rates_value}")
+
+    if adjust_rates_value in ("minrate", "static", "true", "only"):
+        if float(offer_template.get("minrate") or 0) <= 0.0:
+            print(
+                f"Skipping {offer_template['name']} - minrate must be > 0 for {adjust_rates_value} mode"
+            )
+            return None
+
+    oracle_rate = None
+    # Get oracle rates if needed (for "true", "false", "all", and unknown modes)
+    if is_part_to_part:
+        use_rate = 1.0
+        print("Using fixed rate 1.0 for PART to PART (or variants)")
+        offer_template["adjust_rates_based_on_market"] = "static"
+
+    elif adjust_rates_value not in ["only", "minrate", "static"]:
+        try:
+            rates = read_json_api(
+                "rates",
+                {
+                    "coin_from": coin_from_id_for_rates,
+                    "coin_to": coin_to_id_for_rates,
+                    "max_age": config["rate_max_age_seconds"],
+                },
+            )
+
+            if not isinstance(rates, dict):
+                if args.debug:
+                    print(
+                        f"Invalid rates response type: {type(rates)}, content: {rates}"
+                    )
+                else:
+                    print(f"Skipping {offer_template['name']} - invalid rates response")
+
+            if args.debug:
+                print("Rates response:", rates)
+
+            use_rate = None
+
+            if (
+                "oracle" in rates
+                and isinstance(rates["oracle"], dict)
+                and "rate_inferred" in rates["oracle"]
+            ):
+                oracle_rate = float(rates["oracle"]["rate_inferred"])
+                use_rate = oracle_rate
+                print(f"Using oracle rate: {use_rate}")
+            else:
+                print(
+                    f"No oracle rate available for {coin_from_data_name} to {coin_to_data['ticker']}"
+                )
+        except Exception as e:
+            if args.debug:
+                print(
+                    f"Error getting rates for {coin_from_data_name} to {coin_to_data['ticker']}: {e}"
+                )
+
+    # Fetch Orderbook data if needed (for "true", "only", "all", and "minrate" modes)
+    market_rate = None
+    if adjust_rates_value in ["true", "only", "all", "minrate"]:
+        try:
+            if args.debug:
+                print(
+                    f"Fetching offers with coin_from_id: {coin_from_data['id']}, coin_to_id: {coin_to_data['id']}"
+                )
+
+            received_offers = read_json_api(
+                "offers",
+                {
+                    "active": "active",
+                    "include_sent": False,
+                    "coin_from": coin_from_data["id"],
+                    "coin_to": coin_to_data["id"],
+                    "with_extra_info": True,
+                },
+            )
+
+            if not isinstance(received_offers, list):
+                if args.debug:
+                    print(
+                        f"Invalid market offers response type: {type(received_offers)}, content: {received_offers}"
+                    )
+                received_offers = []
+
+        except Exception as e:
+            if args.debug:
+                print(f"Error getting market offers: {e}")
+            received_offers = []
+
+        if args.debug:
+            coin_from_name = offer_template["coin_from"]
+            coin_to_name = offer_template["coin_to"]
+            print(
+                f"Found {len(received_offers)} existing offers for {coin_from_name} to {coin_to_name}"
+            )
+
+        if adjust_rates_value in ["true", "only", "all", "minrate"]:
+            original_count = len(received_offers)
+            auto_accept_offers = []
+
+            if "automation_strategy" not in offer_template:
+                template_strategy = "accept_all"
+            else:
+                template_strategy = offer_template["automation_strategy"]
+
+            for offer in received_offers:
+                try:
+                    offer_id = offer.get("offer_id", "unknown")
+                    offer_strat_id = offer.get("automation_strat_id", 0)
+                    if args.debug:
+                        print(f"Checking offer {offer_id} from {offer['addr_from']}")
+                        print(f"Automation strategy ID: {offer_strat_id}")
+
+                    if template_strategy == "accept_all" and offer_strat_id == 1:
+                        auto_accept_offers.append(offer)
+                        if args.debug:
+                            print(
+                                f"Using {template_strategy}. Offer strategy = {offer_strat_id}. Added offer: {offer_id}"
+                            )
+                    elif template_strategy == "accept_known" and offer_strat_id in [
+                        1,
+                        2,
+                    ]:
+                        auto_accept_offers.append(offer)
+                        if args.debug:
+                            print(
+                                f"Using {template_strategy}. Offer strategy = {offer_strat_id}. Added offer: {offer_id}"
+                            )
+                    elif template_strategy == "none" or not template_strategy:
+                        auto_accept_offers.append(offer)
+                        if args.debug:
+                            print(
+                                f"Automation_strategy is disabled. Adding all offers. offer: {offer_id}"
+                            )
+                    elif template_strategy in ["accept_all", "accept_known"]:
+                        if args.debug:
+                            print(
+                                f"Offer not a match for {template_strategy}. Skipping offer: {offer_id}"
+                            )
+
+                except Exception as e:
+                    if args.debug:
+                        print(
+                            f"Error checking automation strategy for offer {offer.get('offer_id', 'unknown')}: {e}"
+                        )
+                    continue
+
+            received_offers = auto_accept_offers
+            if args.debug:
+                print(
+                    f"Filtered to {len(received_offers)} automation_strategy: '{template_strategy}' offers (from {original_count} total)"
+                )
+
+        # Calculate market rate if offers are available
+        if received_offers:
+            market_rates = [float(offer["rate"]) for offer in received_offers]
+            if market_rates:
+                min_market_rate = min(market_rates)
+                max_market_rate = max(market_rates)
+                avg_market_rate = sum(market_rates) / len(market_rates)
+
+                # Set market rate to the best rate found
+                market_rate = min_market_rate
+
+                # Log market statistics
+                print(
+                    f"Market statistics ({template_strategy}) - Count: {len(market_rates)}, Avg: {avg_market_rate:.8f}, Min: {min_market_rate:.8f}, Max: {max_market_rate:.8f}"
+                )
+            else:
+                print("No valid market rates found in existing offers")
+
+    if adjust_rates_value == "false":
+        #  Use oracle only, fail if unavailable
+        if is_part_to_part:
+            use_rate = 1
+        elif oracle_rate:
+            print(f"Using oracle rate only: {oracle_rate}")
+            use_rate = oracle_rate
+        else:
+            print(f"Oracle rate unavailable. Skipping {offer_template['name']}")
+            return None
+
+    elif adjust_rates_value == "true":
+        # Use higher of oracle + orderbook, fail if both unavailable
+        if all((oracle_rate, market_rate)):
+            # Use the higher rate between oracle and market
+            use_rate = max(oracle_rate, market_rate)
+            print(
+                f"Using higher base rate - Oracle: {oracle_rate}, Market: {market_rate}, Selected: {use_rate}"
+            )
+        elif market_rate:
+            # Fallback to Orderbook data if no oracle rate
+            use_rate = market_rate
+            print(f"Oracle unavailable. using orderbook: {use_rate}")
+        elif oracle_rate:
+            # Fallback to oracle if no Orderbook data
+            use_rate = oracle_rate
+            print(f"Using oracle rate only: {oracle_rate}")
+        else:
+            print(f"Rates unavailable. Skipping {offer_template['name']}")
+            return None
+
+    elif adjust_rates_value == "all":
+        # Use higher of oracle + orderbook, fail if either unavailable
+        if all((oracle_rate, market_rate)):
+            # Use the higher rate between oracle and market
+            use_rate = max(oracle_rate, market_rate)
+            print(
+                f"Using higher rate - Oracle: {oracle_rate}, Market: {market_rate}, Selected: {use_rate}"
+            )
+        else:
+            print(
+                f"ERROR: Failed to obtain market data available in 'all' mode for {offer_template['name']}"
+            )
+            print(
+                f"Skipping {offer_template['name']} - 'all' mode requires external rates from all sources"
+            )
+            return None
+
+    elif adjust_rates_value in ["minrate", "only"]:
+        # Use orderbook, fallback to minrate if no market rates
+        if market_rate:
+            use_rate = market_rate
+            print(f"Using market rate: {use_rate}")
+        elif adjust_rates_value == "minrate":
+            use_rate = offer_template["minrate"]
+            print(f"No market data available. Using minrate: {use_rate}")
+        elif adjust_rates_value == "only":
+            print(
+                f"Skipping {offer_template['name']}, market-only requires existing offers"
+            )
+            return None
+
+    elif adjust_rates_value == "static":
+        # Use static / fixed rate + tweak
+        use_rate = offer_template["minrate"]
+        print(f"Using minrate as base: {use_rate}")
+
+    else:
+        # Unknown mode, default to oracle
+        print(
+            f"Unknown adjust_rates_based_on_market value: {adjust_rates_value}, defaulting to oracle"
+        )
+        if oracle_rate:
+            use_rate = oracle_rate
+            print(f"Using oracle rate only: {oracle_rate}")
+        else:
+            print(f"Oracle rate unavailable. Skipping {offer_template['name']}")
+            return None
+
+    # Apply ratetweakpercent
+    tweak = (offer_template["ratetweakpercent"] / 100.0) + 1.0
+    print(
+        f"Using ratetweakpercent {offer_template['ratetweakpercent']}% for adjustment, tweak factor: {tweak}"
+    )
+    # tweak market_rate, oracle_rate and static type only. Dont tweak minrate when it's a fallback
+    if use_rate in [oracle_rate, market_rate] or adjust_rates_value == "static":
+        use_rate = use_rate * tweak
+    if market_rate:
+        market_rate = market_rate * tweak
+        print(
+            f"Calculated market rate: {market_rate} (min market: {min_market_rate}, tweak: {tweak})"
+        )
+    if oracle_rate:
+        oracle_rate = oracle_rate * tweak
+        print(f"Calculated oracle rate: {oracle_rate}, tweak: {tweak}")
+
+    # Ensure we don't go below minimum rate
+    if use_rate < offer_template["minrate"]:
+        print(
+            f"Calculated rate {use_rate} is below minimum rate {offer_template['minrate']}, using minimum"
+        )
+        use_rate = offer_template["minrate"]
+
+    return use_rate
+
+
 def process_offers(args, config, script_state) -> None:
     if shutdown_in_progress:
         return
@@ -793,7 +1165,6 @@ def process_offers(args, config, script_state) -> None:
             continue
 
         coin_ticker = coin_from_data["ticker"]
-        coin_from_data_name = offer_template["coin_from"]
 
         try:
             wallet_from = get_wallet_info(coin_ticker)
@@ -899,6 +1270,25 @@ def process_offers(args, config, script_state) -> None:
             if "offer_id" in prev_offer:
                 template_offer_ids.add(prev_offer["offer_id"])
 
+        use_rate = None
+        if get_adjust_rates_mode(offer_template, config) in (
+            "static",
+            "only",
+            "minrate",
+        ):
+            default_drift_percent = 0.0
+        else:
+            default_drift_percent = max(offer_template["ratetweakpercent"], 1.0)
+        revoke_drift_percent = float(
+            offer_template.get("revoke_drift_percent", default_drift_percent)
+        )
+        if revoke_drift_percent > 0 and any(
+            offer.get("offer_id") in template_offer_ids for offer in sent_offers
+        ):
+            use_rate = get_template_rate(
+                offer_template, coin_from_data, coin_to_data, config, args
+            )
+
         matching_sent_offers = []
         for offer in sent_offers:
             offer_id = offer.get("offer_id")
@@ -910,6 +1300,7 @@ def process_offers(args, config, script_state) -> None:
                 offers_found += 1
 
                 offer_amount_from = float(offer.get("amount_from", 0))
+                offer_rate = float(offer["rate"])
                 min_coin_from_amt = float(offer_template.get("min_coin_from_amt", 0))
 
                 if offer_amount_from > wallet_balance:
@@ -918,11 +1309,6 @@ def process_offers(args, config, script_state) -> None:
                     )
                     if revoke_offer(offer_id, args):
                         print("Offer revoked, will repost with accurate amount")
-                        for i, prev_offer in enumerate(prev_template_offers):
-                            if prev_offer.get("offer_id") == offer_id:
-                                del prev_template_offers[i]
-                                break
-                        write_state(args.statefile, script_state)
                         offers_found -= 1
                 elif template_fixed_remaining is not None and (
                     float(offer.get("tracking_filled_amount", 0))
@@ -946,6 +1332,23 @@ def process_offers(args, config, script_state) -> None:
                     )
                     if revoke_offer(offer_id, args):
                         print("Offer revoked successfully")
+                elif (
+                    use_rate is not None
+                    and use_rate > 0
+                    and abs(offer_rate / use_rate - 1) * 100 > revoke_drift_percent
+                    and (
+                        offer_rate < use_rate
+                        or script_state.get("delay_next_offer_before", 0)
+                        <= int(time.time())
+                    )
+                ):
+                    print(
+                        f"Revoking offer {offer_id}, rate {offer['rate']} is more than "
+                        f"{revoke_drift_percent}% {'below' if offer_rate < use_rate else 'above'} "
+                        f"{use_rate:.8f}"
+                    )
+                    if revoke_offer(offer_id, args, refuse_if_negotiating=True):
+                        offers_found -= 1
             else:
                 coin_from_match = offer.get("coin_from") == coin_from_data["id"]
                 coin_to_match = offer.get("coin_to") == coin_to_data["id"]
@@ -977,22 +1380,15 @@ def process_offers(args, config, script_state) -> None:
                     result = read_json_api(f"revokeoffer/{old_offer_id}", {})
                     if args.debug:
                         print(f"Revoke result: {result}")
-
-                    for i, prev_offer in enumerate(prev_template_offers):
-                        if prev_offer.get("offer_id") == old_offer_id:
-                            del prev_template_offers[i]
-                            break
                 except Exception as e:
                     print(f"Error revoking duplicate offer {old_offer_id}: {e}")
 
             offers_found = 1
 
             if newest_offer.get("offer_id") not in template_offer_ids:
-                if "offers" not in script_state:
-                    script_state["offers"] = {}
-                if offer_template["name"] not in script_state["offers"]:
-                    script_state["offers"][offer_template["name"]] = []
-                script_state["offers"][offer_template["name"]].append(
+                script_state.setdefault("offers", {}).setdefault(
+                    offer_template["id"], []
+                ).append(
                     {"offer_id": newest_offer["offer_id"], "time": int(time.time())}
                 )
                 write_state(args.statefile, script_state)
@@ -1006,8 +1402,14 @@ def process_offers(args, config, script_state) -> None:
             min_offer_amount: float = float(
                 offer_template.get("amount_step", max_offer_amount)
             )
+            offer_ceiling: float = max_offer_amount
+            if template_fixed_remaining is not None:
+                offer_ceiling = min(max_offer_amount, template_fixed_remaining)
             fee_reserve = get_fee_reserve(
-                coin_from_data["id"], coin_to_data["id"], config["fee_reserve_mult"]
+                coin_from_data["id"],
+                coin_to_data["id"],
+                offer_ceiling,
+                config["fee_reserve_mult"],
             )
             if fee_reserve is None:
                 print(
@@ -1021,9 +1423,6 @@ def process_offers(args, config, script_state) -> None:
             )
             spendable_balance: float = wallet_balance - template_in_flight
 
-            offer_ceiling: float = max_offer_amount
-            if template_fixed_remaining is not None:
-                offer_ceiling = min(max_offer_amount, template_fixed_remaining)
             min_viable_amount: float = min(min_offer_amount, offer_ceiling)
 
             if spendable_balance - min_viable_amount <= min_wallet_from_amount:
@@ -1058,336 +1457,46 @@ def process_offers(args, config, script_state) -> None:
                 )
             break
 
-        coin_from_id_for_rates = coin_from_data["id"]
-        coin_to_id_for_rates = coin_to_data["id"]
-
-        if (
-            "ticker" in coin_from_data
-            and coin_from_data["ticker"] == "PART"
-            and "variant" in coin_from_data
-        ):
-            coin_from_id_for_rates = 1  # PART coin ID
-            print(
-                f"Using base PART (ID: {coin_from_id_for_rates}) for rate lookup instead of {coin_from_data_name}"
+        if use_rate is None:
+            use_rate = get_template_rate(
+                offer_template, coin_from_data, coin_to_data, config, args
             )
-
-        if (
-            "ticker" in coin_to_data
-            and coin_to_data["ticker"] == "PART"
-            and "variant" in coin_to_data
-        ):
-            coin_to_id_for_rates = 1  # PART coin ID
-            print(
-                f"Using base PART (ID: {coin_to_id_for_rates}) for rate lookup instead of {coin_to_data['ticker']}"
-            )
-
-        is_part_to_part = False
-
-        if "ticker" in coin_from_data and "ticker" in coin_to_data:
-            if coin_from_data["ticker"] == "PART" and coin_to_data["ticker"] == "PART":
-                is_part_to_part = True
-
-        if coin_from_id_for_rates == 1 and coin_to_id_for_rates == 1:  # Both PART
-            is_part_to_part = True
-
-        # Get adjust_rates_based_on_market setting (WIP)
-        adjust_rates_value = offer_template.get("adjust_rates_based_on_market", "false")
-
-        if isinstance(adjust_rates_value, bool):
-            adjust_rates_value = "true" if adjust_rates_value else "false"
-        elif adjust_rates_value is True:
-            adjust_rates_value = "true"
-        elif adjust_rates_value is False:
-            adjust_rates_value = "false"
-
-        # Fallback to global config
-        if "adjust_rates_based_on_market" not in offer_template:
-            global_setting = config.get("adjust_rates_based_on_market", False)
-            if isinstance(global_setting, bool):
-                adjust_rates_value = "true" if global_setting else "false"
-            else:
-                adjust_rates_value = str(global_setting)
-
-        if args.debug:
-            print(
-                f"Adjust rates mode for {offer_template['name']}: {adjust_rates_value}"
-            )
-
-        if adjust_rates_value in ("minrate", "static", "true", "only"):
-            if float(offer_template.get("minrate") or 0) <= 0.0:
-                print(
-                    f"Skipping {offer_template['name']} - minrate must be > 0 for {adjust_rates_value} mode"
-                )
+            if use_rate is None:
                 continue
 
-        oracle_rate = None
-        # Get oracle rates if needed (for "true", "false", "all", and unknown modes)
-        if is_part_to_part:
-            use_rate = 1.0
-            print("Using fixed rate 1.0 for PART to PART (or variants)")
-            offer_template["adjust_rates_based_on_market"] = "static"
-
-        elif adjust_rates_value not in ["only", "minrate", "static"]:
-            try:
-                rates = read_json_api(
-                    "rates",
-                    {
-                        "coin_from": coin_from_id_for_rates,
-                        "coin_to": coin_to_id_for_rates,
-                    },
-                )
-
-                if not isinstance(rates, dict):
-                    if args.debug:
-                        print(
-                            f"Invalid rates response type: {type(rates)}, content: {rates}"
-                        )
-                    else:
-                        print(
-                            f"Skipping {offer_template['name']} - invalid rates response"
-                        )
-
-                if args.debug:
-                    print("Rates response:", rates)
-
-                use_rate = None
-
-                if (
-                    "oracle" in rates
-                    and isinstance(rates["oracle"], dict)
-                    and "rate_inferred" in rates["oracle"]
-                ):
-                    oracle_rate = float(rates["oracle"]["rate_inferred"])
-                    use_rate = oracle_rate
-                    print(f"Using oracle rate: {use_rate}")
-                else:
-                    print(
-                        f"No oracle rate available for {coin_from_data_name} to {coin_to_data['ticker']}"
-                    )
-            except Exception as e:
-                if args.debug:
-                    print(
-                        f"Error getting rates for {coin_from_data_name} to {coin_to_data['ticker']}: {e}"
-                    )
-
-        # Fetch Orderbook data if needed (for "true", "only", "all", and "minrate" modes)
-        market_rate = None
-        if adjust_rates_value in ["true", "only", "all", "minrate"]:
-            try:
-                if args.debug:
-                    print(
-                        f"Fetching offers with coin_from_id: {coin_from_data['id']}, coin_to_id: {coin_to_data['id']}"
-                    )
-
-                received_offers = read_json_api(
-                    "offers",
-                    {
-                        "active": "active",
-                        "include_sent": False,
-                        "coin_from": coin_from_data["id"],
-                        "coin_to": coin_to_data["id"],
-                        "with_extra_info": True,
-                    },
-                )
-
-                if not isinstance(received_offers, list):
-                    if args.debug:
-                        print(
-                            f"Invalid market offers response type: {type(received_offers)}, content: {received_offers}"
-                        )
-                    received_offers = []
-
-            except Exception as e:
-                if args.debug:
-                    print(f"Error getting market offers: {e}")
-                received_offers = []
-
-            if args.debug:
-                coin_from_name = offer_template["coin_from"]
-                coin_to_name = offer_template["coin_to"]
-                print(
-                    f"Found {len(received_offers)} existing offers for {coin_from_name} to {coin_to_name}"
-                )
-
-            if adjust_rates_value in ["true", "only", "all", "minrate"]:
-                original_count = len(received_offers)
-                auto_accept_offers = []
-
-                if "automation_strategy" not in offer_template:
-                    template_strategy = "accept_all"
-                else:
-                    template_strategy = offer_template["automation_strategy"]
-
-                for offer in received_offers:
-                    try:
-                        offer_id = offer.get("offer_id", "unknown")
-                        offer_strat_id = offer.get("automation_strat_id", 0)
-                        if args.debug:
-                            print(
-                                f"Checking offer {offer_id} from {offer['addr_from']}"
-                            )
-                            print(f"Automation strategy ID: {offer_strat_id}")
-
-                        if template_strategy == "accept_all" and offer_strat_id == 1:
-                            auto_accept_offers.append(offer)
-                            if args.debug:
-                                print(
-                                    f"Using {template_strategy}. Offer strategy = {offer_strat_id}. Added offer: {offer_id}"
-                                )
-                        elif template_strategy == "accept_known" and offer_strat_id in [
-                            1,
-                            2,
-                        ]:
-                            auto_accept_offers.append(offer)
-                            if args.debug:
-                                print(
-                                    f"Using {template_strategy}. Offer strategy = {offer_strat_id}. Added offer: {offer_id}"
-                                )
-                        elif template_strategy == "none" or not template_strategy:
-                            auto_accept_offers.append(offer)
-                            if args.debug:
-                                print(
-                                    f"Automation_strategy is disabled. Adding all offers. offer: {offer_id}"
-                                )
-                        elif template_strategy in ["accept_all", "accept_known"]:
-                            if args.debug:
-                                print(
-                                    f"Offer not a match for {template_strategy}. Skipping offer: {offer_id}"
-                                )
-
-                    except Exception as e:
-                        if args.debug:
-                            print(
-                                f"Error checking automation strategy for offer {offer.get('offer_id', 'unknown')}: {e}"
-                            )
-                        continue
-
-                received_offers = auto_accept_offers
-                if args.debug:
-                    print(
-                        f"Filtered to {len(received_offers)} automation_strategy: '{template_strategy}' offers (from {original_count} total)"
-                    )
-
-            # Calculate market rate if offers are available
-            if received_offers:
-                market_rates = [float(offer["rate"]) for offer in received_offers]
-                if market_rates:
-                    min_market_rate = min(market_rates)
-                    max_market_rate = max(market_rates)
-                    avg_market_rate = sum(market_rates) / len(market_rates)
-
-                    # Set market rate to the best rate found
-                    market_rate = min_market_rate
-
-                    # Log market statistics
-                    print(
-                        f"Market statistics ({template_strategy}) - Count: {len(market_rates)}, Avg: {avg_market_rate:.8f}, Min: {min_market_rate:.8f}, Max: {max_market_rate:.8f}"
-                    )
-                else:
-                    print("No valid market rates found in existing offers")
-
-        if adjust_rates_value == "false":
-            #  Use oracle only, fail if unavailable
-            if is_part_to_part:
-                use_rate = 1
-            elif oracle_rate:
-                print(f"Using oracle rate only: {oracle_rate}")
-                use_rate = oracle_rate
-            else:
-                print(f"Oracle rate unavailable. Skipping {offer_template['name']}")
-                continue
-
-        elif adjust_rates_value == "true":
-            # Use higher of oracle + orderbook, fail if both unavailable
-            if all((oracle_rate, market_rate)):
-                # Use the higher rate between oracle and market
-                use_rate = max(oracle_rate, market_rate)
-                print(
-                    f"Using higher base rate - Oracle: {oracle_rate}, Market: {market_rate}, Selected: {use_rate}"
-                )
-            elif market_rate:
-                # Fallback to Orderbook data if no oracle rate
-                use_rate = market_rate
-                print(f"Oracle unavailable. using orderbook: {use_rate}")
-            elif oracle_rate:
-                # Fallback to oracle if no Orderbook data
-                use_rate = oracle_rate
-                print(f"Using oracle rate only: {oracle_rate}")
-            else:
-                print(f"Rates unavailable. Skipping {offer_template['name']}")
-                continue
-
-        elif adjust_rates_value == "all":
-            # Use higher of oracle + orderbook, fail if either unavailable
-            if all((oracle_rate, market_rate)):
-                # Use the higher rate between oracle and market
-                use_rate = max(oracle_rate, market_rate)
-                print(
-                    f"Using higher rate - Oracle: {oracle_rate}, Market: {market_rate}, Selected: {use_rate}"
-                )
-            else:
-                print(
-                    f"ERROR: Failed to obtain market data available in 'all' mode for {offer_template['name']}"
-                )
-                print(
-                    f"Skipping {offer_template['name']} - 'all' mode requires external rates from all sources"
-                )
-                continue
-
-        elif adjust_rates_value in ["minrate", "only"]:
-            # Use orderbook, fallback to minrate if no market rates
-            if market_rate:
-                use_rate = market_rate
-                print(f"Using market rate: {use_rate}")
-            elif adjust_rates_value == "minrate":
-                use_rate = offer_template["minrate"]
-                print(f"No market data available. Using minrate: {use_rate}")
-            elif adjust_rates_value == "only":
-                print(
-                    f"Skipping {offer_template['name']}, market-only requires existing offers"
-                )
-                continue
-
-        elif adjust_rates_value == "static":
-            # Use static / fixed rate + tweak
-            use_rate = offer_template["minrate"]
-            print(f"Using minrate as base: {use_rate}")
-
-        else:
-            # Unknown mode, default to oracle
+        min_swap_amount = float(offer_template.get("min_swap_amount", 0))
+        if offer_amount < min_swap_amount:
             print(
-                f"Unknown adjust_rates_based_on_market value: {adjust_rates_value}, defaulting to oracle"
+                f"Skipping template {offer_template['name']}, balance allows {offer_amount} {coin_from_data['ticker']}, below min_swap_amount {min_swap_amount}"
             )
-            if oracle_rate:
-                use_rate = oracle_rate
-                print(f"Using oracle rate only: {oracle_rate}")
-            else:
-                print(f"Oracle rate unavailable. Skipping {offer_template['name']}")
+            continue
+
+        coin_from_max = float(coin_from_data["max_amount"])
+        coin_to_max = float(coin_to_data["max_amount"])
+        if offer_amount > coin_from_max or offer_amount * use_rate > coin_to_max:
+            amount_limit = coin_from_max
+            if use_rate > 0:
+                amount_limit = min(amount_limit, coin_to_max / use_rate)
+            steps = int(amount_limit / min_offer_amount)
+            if (
+                min_offer_amount * steps > coin_from_max
+                or min_offer_amount * steps * use_rate > coin_to_max
+            ):
+                steps -= 1
+            if steps <= 0:
+                print(
+                    f"Skipping template {offer_template['name']}, one amount_step exceeds the {coin_from_data['ticker']} or {coin_to_data['ticker']} maximum at rate {use_rate}"
+                )
                 continue
-
-        # Apply ratetweakpercent
-        tweak = (offer_template["ratetweakpercent"] / 100.0) + 1.0
-        print(
-            f"Using ratetweakpercent {offer_template['ratetweakpercent']}% for adjustment, tweak factor: {tweak}"
-        )
-        # tweak market_rate, oracle_rate and static type only. Dont tweak minrate when it's a fallback
-        if use_rate in [oracle_rate, market_rate] or adjust_rates_value == "static":
-            use_rate = use_rate * tweak
-        if market_rate:
-            market_rate = market_rate * tweak
+            offer_amount = min_offer_amount * steps
             print(
-                f"Calculated market rate: {market_rate} (min market: {min_market_rate}, tweak: {tweak})"
+                f"Reduced offer for {offer_template['name']} to {offer_amount} {coin_from_data['ticker']} to stay within the {coin_from_data['ticker']} and {coin_to_data['ticker']} maximums"
             )
-        if oracle_rate:
-            oracle_rate = oracle_rate * tweak
-            print(f"Calculated oracle rate: {oracle_rate}, tweak: {tweak}")
-
-        # Ensure we don't go below minimum rate
-        if use_rate < offer_template["minrate"]:
-            print(
-                f"Calculated rate {use_rate} is below minimum rate {offer_template['minrate']}, using minimum"
-            )
-            use_rate = offer_template["minrate"]
+            if min_swap_amount > offer_amount:
+                print(
+                    f"Lowering min_swap_amount for {offer_template['name']} to the reduced offer amount {offer_amount}"
+                )
+                min_swap_amount = offer_amount
 
         if args.debug:
             print(
@@ -1403,6 +1512,16 @@ def process_offers(args, config, script_state) -> None:
                     coin_to_data["ticker"],
                     use_rate,
                 )
+            )
+        if offer_template["address"] == "static":
+            offer_template["address"] = read_json_api(
+                "smsgaddresses/new", {"addressnote": f"AMM {offer_template['name']}"}
+            )["new_address"]
+            print(
+                f"Created static address {offer_template['address']} for {offer_template['name']}"
+            )
+            saveTemplateAddress(
+                args.configfile, offer_template["id"], offer_template["address"]
             )
         template_from_addr = offer_template["address"]
 
@@ -1440,7 +1559,7 @@ def process_offers(args, config, script_state) -> None:
         }
 
         if "min_swap_amount" in offer_template:
-            offer_data["amt_bid_min"] = offer_template["min_swap_amount"]
+            offer_data["amt_bid_min"] = min_swap_amount
 
         offer_mode = offer_template.get("offer_mode", "standing")
         offer_data["offer_mode"] = offer_mode
@@ -1471,7 +1590,9 @@ def process_offers(args, config, script_state) -> None:
         )
 
         # Check if we still need to create an offer after bidding
-        min_remaining_offer = offer_template.get("min_remaining_offer", 0.001)
+        min_remaining_offer = offer_template.get(
+            "min_remaining_offer", float(coin_from_data["min_amount"])
+        )
         if final_offer_amount < min_remaining_offer:
             print(
                 f"Fully filled via bids, skipping AMM offer creation for {offer_template['name']}"
@@ -1735,9 +1856,7 @@ def process_bids(args, config, script_state) -> None:
                     print(f"Error processing offer data: {e}, offer: {offer}")
                 continue
 
-            min_swap_amount = bid_template.get(
-                "min_swap_amount", 0.001
-            )  # TODO: Make default vary per coin
+            min_swap_amount = bid_template["min_swap_amount"]
             can_adjust_offer_amount: bool = offer["amount_negotiable"]
             can_adjust_bid_amount: bool = bid_template.get("amount_variable", True)
             can_adjust_amount: bool = can_adjust_offer_amount and can_adjust_bid_amount

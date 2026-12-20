@@ -16,6 +16,7 @@ import websocket
 from queue import Queue, Empty, Full
 
 from basicswap.util.smsg import (
+    SMSG_VERSION_LEGACY,
     smsgEncrypt,
     smsgDecrypt,
     smsgGetID,
@@ -27,7 +28,8 @@ from basicswap.util import ensure, TemporaryError
 from basicswap.util.address import (
     decodeWif,
 )
-from basicswap.basicswap_util import AddressTypes, MessageNetworks
+from basicswap.basicswap_util import MessageNetworks
+from basicswap.util.logging import LogCategories as LC
 from basicswap.network.nostr.client import installFrameLimits
 
 MAX_RECV_QUEUE_SIZE: int = 5000
@@ -255,23 +257,23 @@ def encryptMsg(
     deterministic=False,
     difficulty_target=0x1EFFFFFF,
     pubkey_to: bytes = None,
+    smsg_version: bytes = SMSG_VERSION_LEGACY,
 ) -> bytes:
-    self.log.debug("encryptMsg")
+    self.logD(LC.NET, "encryptMsg")
 
     if pubkey_to is None:
         pubkey_to = self.getPubkeyForAddress(cursor, addr_to)
     privkey_from = self.getPrivkeyForAddress(cursor, addr_from)
 
-    payload_format: int = 2
     smsg_msg: bytes = smsgEncrypt(
         privkey_from,
         pubkey_to,
         payload,
         timestamp,
         deterministic,
-        payload_format,
         msg_valid,
         difficulty_target=difficulty_target,
+        smsg_version=smsg_version,
     )
 
     return smsg_msg
@@ -290,8 +292,9 @@ def sendSimplexMsg(
     to_contact_id: int = None,
     return_msg: bool = False,
     difficulty_target=0x1EFFFFFF,
+    smsg_version: bytes = SMSG_VERSION_LEGACY,
 ) -> bytes:
-    self.log.debug("sendSimplexMsg")
+    self.logD(LC.NET, "sendSimplexMsg")
 
     smsg_msg: bytes = encryptMsg(
         self,
@@ -303,6 +306,7 @@ def sendSimplexMsg(
         timestamp,
         deterministic,
         difficulty_target,
+        smsg_version=smsg_version,
     )
     smsg_id = smsgGetID(smsg_msg)
 
@@ -362,27 +366,7 @@ def decryptSimplexMsg(self, msg_data):
     except Exception as e:  # noqa: F841
         pass
 
-    query: str = """SELECT DISTINCT address FROM (
-        SELECT b.bid_addr AS address FROM bids b
-               JOIN bidstates s ON b.state = s.state_id
-               WHERE b.active_ind = 1 AND b.was_sent = 1
-                     AND (s.in_progress OR (s.swap_ended = 0 AND b.expire_at > :now))
-        UNION
-        SELECT o.addr_from AS address FROM bids b
-               JOIN bidstates s ON b.state = s.state_id
-               JOIN offers o ON o.offer_id = b.offer_id
-               WHERE b.active_ind = 1 AND b.was_received = 1
-                     AND (s.in_progress OR (s.swap_ended = 0 AND b.expire_at > :now))
-        UNION
-        SELECT addr_from AS address FROM offers
-               WHERE active_ind = 1 AND was_sent = 1 AND expire_at > :now
-        UNION
-        SELECT smsg_addr_local AS address FROM direct_message_routes
-               WHERE active_ind = 2
-        UNION
-        SELECT addr AS address FROM smsgaddresses
-               WHERE active_ind = 1 AND use_type IN (:local_portal, :recv_offer)
-        )"""
+    query: str = self.liveMessageAddressesQuery()
 
     now: int = self.getTime()
 
@@ -390,11 +374,7 @@ def decryptSimplexMsg(self, msg_data):
         cursor = self.openDB()
         addr_rows = cursor.execute(
             query,
-            {
-                "now": now,
-                "local_portal": AddressTypes.PORTAL_LOCAL,
-                "recv_offer": AddressTypes.RECV_OFFER,
-            },
+            {"now": now},
         ).fetchall()
         decrypted = None
         for row in addr_rows:

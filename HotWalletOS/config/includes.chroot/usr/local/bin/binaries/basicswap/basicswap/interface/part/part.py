@@ -1318,7 +1318,7 @@ class PARTInterfaceBlind(PARTInterface):
         output_amount: int,
         feerate: int,
         unlock_time: int = 0,
-    ) -> bytes:
+    ) -> tuple[bytes, int | None]:
         Kbv = self.getPubkey(vkbv)
         sx_addr = self.formatStealthAddress(Kbv, Kbs)
         self._log.debug("sx_addr: {}".format(sx_addr))
@@ -1335,11 +1335,11 @@ class PARTInterfaceBlind(PARTInterface):
             self._anon_tx_ring_size,
             1,
             False,
-            {"conf_target": self._conf_target, "blind_watchonly_visible": True},
+            {"feeRate": self.format_amount(feerate), "blind_watchonly_visible": True},
         ]
 
         txid = self.rpc_wallet("sendtypeto", params)
-        return bytes.fromhex(txid)
+        return bytes.fromhex(txid), None
 
     def max_batched_lock_outputs(self) -> int:
         # TODO: Confirm the real limit; Particl bounds a tx by size, not output count.
@@ -1366,7 +1366,7 @@ class PARTInterfaceBlind(PARTInterface):
             self._anon_tx_ring_size,
             1,
             False,
-            {"conf_target": self._conf_target, "blind_watchonly_visible": True},
+            {"feeRate": self.format_amount(feerate), "blind_watchonly_visible": True},
         ]
 
         txid = self.rpc_wallet("sendtypeto", params)
@@ -1402,7 +1402,7 @@ class PARTInterfaceBlind(PARTInterface):
                 )
                 self.rpc_wallet("rescanblockchain", [restore_height])
 
-        params = [{"include_watchonly": True, "search": sx_addr}]
+        params = [{"include_watchonly": True, "search": sx_addr, "count": 0}]
         txns = self.rpc_wallet("filtertransactions", params)
         found_invalid_txid_hex: str = None
         for tx in txns:
@@ -1414,7 +1414,9 @@ class PARTInterfaceBlind(PARTInterface):
                     f"Skipping tx {txid_hex} received on different stealth address"
                 )
                 continue
-            ensure(output["type"] == "blind", "Output is not blind")
+            if output.get("type") != "blind":
+                # Anyone can pay the joint address, only an output of the lock's type counts
+                continue
             if not bid_sender:
                 self.lockWatchOnlyOutput(txid_hex, output["vout"])
             tx_amount = self.make_int(output["amount"])
@@ -1511,7 +1513,7 @@ class PARTInterfaceBlind(PARTInterface):
             self._anon_tx_ring_size,
             1,
             False,
-            {"conf_target": self._conf_target, "inputs": inputs, "show_fee": True},
+            {"feeRate": self.format_amount(b_fee), "inputs": inputs, "show_fee": True},
         ]
         rv = self.rpc_wallet("sendtypeto", params)
         return bytes.fromhex(rv["txid"])
@@ -1539,6 +1541,7 @@ class PARTInterfaceBlind(PARTInterface):
         sub_fee: bool = False,
         lock_unspents: bool = True,
         feerate: int = None,
+        change_addr: str = None,
     ) -> str:
         # Estimate lock tx size / fee
 
@@ -1590,6 +1593,8 @@ class PARTInterfaceBlind(PARTInterface):
             "lockUnspents": lock_unspents,
             "feeRate": fee_rate,
         }
+        if change_addr:
+            options["changeAddress"] = change_addr
         if sub_fee:
             options["subtractFeeFromOutputs"] = [
                 0,
@@ -1680,7 +1685,7 @@ class PARTInterfaceAnon(PARTInterface):
         output_amount: int,
         feerate: int,
         unlock_time: int = 0,
-    ) -> bytes:
+    ) -> tuple[bytes, int | None]:
         Kbv = self.getPubkey(kbv)
         sx_addr = self.formatStealthAddress(Kbv, Kbs)
 
@@ -1700,7 +1705,7 @@ class PARTInterfaceAnon(PARTInterface):
         ]
 
         txid = self.rpc_wallet("sendtypeto", params)
-        return bytes.fromhex(txid)
+        return bytes.fromhex(txid), None
 
     def max_batched_lock_outputs(self) -> int:
         # TODO: Confirm the real limit; Particl bounds a tx by size, not output count.
@@ -1763,7 +1768,7 @@ class PARTInterfaceAnon(PARTInterface):
                 )
                 self.rpc_wallet("rescanblockchain", [restore_height])
 
-        params = [{"include_watchonly": True, "search": sx_addr}]
+        params = [{"include_watchonly": True, "search": sx_addr, "count": 0}]
         txns = self.rpc_wallet("filtertransactions", params)
         found_invalid_txid_hex: str = None
         for tx in txns:
@@ -1775,7 +1780,9 @@ class PARTInterfaceAnon(PARTInterface):
                     f"Skipping tx {txid_hex} received on different stealth address"
                 )
                 continue
-            ensure(output["type"] == "anon", "Output is not anon")
+            if output.get("type") != "anon":
+                # Anyone can pay the joint address, only an output of the lock's type counts
+                continue
             tx_amount: int = self.make_int(output["amount"])
             if bid_sender:
                 tx_amount *= -1

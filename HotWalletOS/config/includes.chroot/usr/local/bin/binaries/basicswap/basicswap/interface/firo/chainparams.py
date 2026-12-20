@@ -13,6 +13,7 @@ params = {
         "coingecko.com": "zcoin",
         # "kraken.com": N/A  # not listed on Kraken
         # "kucoin.com": N/A  # not listed on KuCoin
+        # "hyperliquid.xyz": N/A  # no perp on Hyperliquid
         "mexc.com": "FIROUSDT",
         # "coinlore.com": "46573",  # no per-coin timestamp, used only where CoinPaprika is unreliable
         "coinpaprika.com": "firo-firo",
@@ -32,7 +33,7 @@ params = {
         "key_prefix": 210,
         "hrp": "",
         "bip44": 136,
-        "min_amount": 100000,
+        "min_amount": COIN,
         "max_amount": 10000000 * COIN,
     },
     "testnet": {
@@ -42,7 +43,7 @@ params = {
         "key_prefix": 185,
         "hrp": "",
         "bip44": 1,
-        "min_amount": 100000,
+        "min_amount": COIN,
         "max_amount": 10000000 * COIN,
     },
     "regtest": {

@@ -9,8 +9,9 @@ TARGET_DIRS=(
 
 echo "=== Initializing Target Directories ==="
 for DIR in "${TARGET_DIRS[@]}"; do
+    rm -rf "$DIR"
     mkdir -p "$DIR"
-    echo "Verified path: $DIR"
+    echo "Cleaned and verified path: $DIR"
 done
 
 # Temporary build directory
@@ -29,8 +30,8 @@ mkdir monero && cd monero
 # latest version
 #wget https://downloads.getmonero.org/cli/linux64 -O monero-cli.tar.bz2
 
-# v0.18.5.1
-wget --show-progress https://downloads.getmonero.org/cli/monero-linux-x64-v0.18.5.1.tar.bz2 -O monero-cli.tar.bz2
+# v0.18.5.4
+wget --show-progress https://downloads.getmonero.org/cli/monero-linux-x64-v0.18.5.4.tar.bz2 -O monero-cli.tar.bz2
 
 tar -xf monero-cli.tar.bz2
 
@@ -39,27 +40,14 @@ for DIR in "${TARGET_DIRS[@]}"; do
 done
 cd ..
 
-########################################
-# Bitcoin Core
-########################################
-echo "=== Bitcoin Core ==="
-mkdir bitcoin && cd bitcoin
-wget https://bitcoincore.org/bin/bitcoin-core-26.0/bitcoin-26.0-x86_64-linux-gnu.tar.gz
-tar -xf bitcoin-26.0-x86_64-linux-gnu.tar.gz
-
-for DIR in "${TARGET_DIRS[@]}"; do
-    cp bitcoin-26.0/bin/* "$DIR/"
-done
-cd ..
-
 
 ########################################
-# Electrum CLI
+# Electrum CLI (Bitcoin)
 ########################################
 echo "=== Electrum CLI ==="
 mkdir electrum && cd electrum
 
-wget https://download.electrum.org/4.7.2/electrum-4.7.2-x86_64.AppImage -O electrum
+wget https://download.electrum.org/4.8.4/electrum-4.8.4-x86_64.AppImage -O electrum
 chmod +x electrum
 
 # Copy to both HotWalletOS and ColdWalletOS
@@ -73,19 +61,17 @@ cd ..
 # Ethereum (Go-Ethereum / Geth)
 ########################################
 
-# ### Ethereum support on hold until BasicSwap integrates it ###
+echo "=== Ethereum (Geth) ==="
+mkdir ethereum && cd ethereum
 
-#echo "=== Ethereum (Geth) ==="
-#mkdir ethereum && cd ethereum
+wget --show-progress https://gethstore.blob.core.windows.net/builds/geth-linux-amd64-1.17.10-1df30b18.tar.gz -O geth.tar.gz
+tar -xf geth.tar.gz
 
-#wget --show-progress https://gethstore.blob.core.windows.net/builds/geth-linux-amd64-1.17.10-1df30b18.tar.gz -O geth.tar.gz
-#tar -xf geth.tar.gz
+for DIR in "${TARGET_DIRS[@]}"; do
+    cp geth-linux-amd64-*/geth "$DIR/"
+done
 
-#for DIR in "${TARGET_DIRS[@]}"; do
-#    cp geth-linux-amd64-*/geth "$DIR/"
-#done
-
-#cd ..
+cd ..
 
 
 ########################################

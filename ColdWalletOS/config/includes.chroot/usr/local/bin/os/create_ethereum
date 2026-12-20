@@ -1,0 +1,148 @@
+#!/bin/bash
+set -e
+
+# ---------------------------------------------------------
+#  UI THEME (Stealth)
+# ---------------------------------------------------------
+export PATH=$PATH:/usr/sbin:/sbin:/usr/local/bin
+export TERM=linux
+stty sane
+
+if [ "$TERM" = "linux" ]; then
+    echo -ne "\e]P459cbe8"
+    echo -ne "\e]P7ffffff"
+    clear
+fi
+
+export NEWT_COLORS='
+  root=black,black
+  window=blue,black
+  shadow=black,black
+  border=blue,black
+  title=blue,black
+  textbox=white,black
+  label=white,black
+  listbox=white,black
+  actlistbox=black,blue
+  button=white,black
+  actbutton=black,white
+  entry=white,black
+'
+
+GETH_BIN="/usr/local/bin/binaries/geth"
+[ -x "$GETH_BIN" ] || GETH_BIN="$(command -v geth || true)"
+
+BASE_DIR="/mnt/vault/ethereum"
+TEMP_KEYSTORE="/tmp/geth_ks_temp_$$"
+META_FILE="/tmp/eth_meta_$$.txt"
+SEED_FILE="/tmp/eth_seed_$$.txt"
+ERR_FILE="/tmp/eth_err_$$.log"
+
+mkdir -p "$BASE_DIR" "$TEMP_KEYSTORE" >/dev/null 2>&1
+trap 'rm -rf "$TEMP_KEYSTORE"; rm -f "$META_FILE" "$SEED_FILE" "$ERR_FILE"' EXIT
+
+# ---------------------------------------------------------
+#  CREATE WALLET (WITH GAUGE)
+# ---------------------------------------------------------
+(
+echo 20
+sleep 0.1
+
+python3 - "$TEMP_KEYSTORE" "$META_FILE" "$SEED_FILE" 2>"$ERR_FILE" <<'PY'
+import json, os, sys
+from mnemonic import Mnemonic
+from eth_account import Account
+
+ks_dir, meta_file, seed_file = sys.argv[1:4]
+Account.enable_unaudited_hdwallet_features()
+
+words = Mnemonic("english").generate(strength=128)
+acct = Account.from_mnemonic(words, account_path="m/44'/60'/0'/0/0")
+addr = acct.address
+ks_json = Account.encrypt(acct.key, "")
+
+os.makedirs(ks_dir, exist_ok=True)
+with open(os.path.join(ks_dir, f"UTC--2026-01-01T00-00-00.000000000Z--{addr[2:].lower()}.json"), "w", encoding="utf-8") as f:
+    json.dump(ks_json, f)
+
+with open(meta_file, "w", encoding="utf-8") as f:
+    f.write(f"{addr}\nm/44'/60'/0'/0/0\n")
+
+with open(seed_file, "w", encoding="utf-8") as f:
+    f.write(words + "\n")
+PY
+
+echo 65
+sleep 0.1
+
+ADDR=$(sed -n '1p' "$META_FILE" 2>/dev/null)
+if [ -n "$ADDR" ] && [ -n "$(ls -A "$TEMP_KEYSTORE" 2>/dev/null)" ]; then
+    mkdir -p "$BASE_DIR/$ADDR/keystore"
+    cp -r "$TEMP_KEYSTORE"/* "$BASE_DIR/$ADDR/keystore/"
+    [ -x "$GETH_BIN" ] && "$GETH_BIN" account list --datadir "$BASE_DIR/$ADDR/keystore" >/dev/null 2>&1 || true
+fi
+sync
+
+echo 100
+sleep 0.1
+) |
+whiptail --gauge "Creating Ethereum wallet...\nPlease wait." 8 50 0
+
+ADDR=$(sed -n '1p' "$META_FILE" 2>/dev/null)
+DERIV_PATH=$(sed -n '2p' "$META_FILE" 2>/dev/null)
+SEED_RAW=$(cat "$SEED_FILE" 2>/dev/null)
+ERR_MSG=$(cat "$ERR_FILE" 2>/dev/null)
+
+if [ -z "$ADDR" ] || [ -z "$SEED_RAW" ]; then
+    whiptail --title "Error" --msgbox "\nWallet generation failed.\n\n${ERR_MSG:-Check mnemonic and eth-account installation.}\n" 0 0
+    /usr/local/bin/os/main_menu
+    exit 0
+fi
+
+# ---------------------------------------------------------
+#  RESTORE DATE & WATCH-ONLY INFO
+# ---------------------------------------------------------
+WALLET_DIR="$BASE_DIR/$ADDR"
+while :; do
+        RESTORE_DATE=$(whiptail --title "Set Restore Date (REQUIRED)" \
+            --nocancel \
+            --inputbox "\nEnter the wallet restore date (YYYY-MM-DD).\n" \
+            10 50 "" 3>&1 1>&2 2>&3)
+
+        [[ $RESTORE_DATE =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && break
+    whiptail --title "Invalid Format" \
+        --msgbox "ERROR: '$RESTORE_DATE' is not valid.\n\nUse YYYY-MM-DD (e.g. 2026-04-29)." 10 50
+done
+
+DEFAULT_DERIV="m/44'/60'/0'/0/0"
+{
+    echo "ADDRESS: $ADDR"
+    echo "RESTORE_DATE: $RESTORE_DATE"
+} > "$WALLET_DIR/watch_info.txt"
+
+WATCH_PATH="/mnt/sallyport/watch_ethereum/$ADDR"
+mkdir -p "$WATCH_PATH" >/dev/null 2>&1
+cp "$WALLET_DIR/watch_info.txt" "$WATCH_PATH/watch_info.txt"
+sync
+
+# ---------------------------------------------------------
+#  POPUPS & SEED DISPLAY
+# ---------------------------------------------------------
+whiptail --title "Ethereum Wallet Created" \
+         --msgbox "\nYour Ethereum wallet has been generated.\n\nAddress:\n$ADDR" 0 0
+
+whiptail --title " WALLET RECOVERY " \
+         --msgbox "\nIt is highly recommended that you write down the information displayed on the next screen. This will allow you to restore your wallet on any other machine in case of data loss.\n\nSTORE IT IN A SAFE PLACE!\n" 0 0
+
+ADDR_SHORT="${ADDR:0:8}...${ADDR: -8}"
+FORMATTED_SEED="Address (shortened): $ADDR_SHORT\nRestore Date: $RESTORE_DATE\n\n"
+
+i=1
+for word in $SEED_RAW; do
+    FORMATTED_SEED+="$(printf "%-15s" "$i.$word")"
+    (( i % 3 == 0 )) && FORMATTED_SEED+="\n"
+    ((i++))
+done
+
+whiptail --title " RECOVERY SEED " --msgbox "$(echo -e "$FORMATTED_SEED")" 16 50
+/usr/local/bin/os/main_menu

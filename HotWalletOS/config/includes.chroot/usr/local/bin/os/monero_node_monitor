@@ -5,7 +5,38 @@ export PATH=/usr/bin:/bin:/usr/local/bin
 NODE_CACHE_FILE="/home/user/monero_node.cfg"
 PROXY="127.0.0.1:9050"
 
-PREVIOUS_NODE_STATE="unknown"
+set_socat_bridge() {
+    local action="$1"
+    local clean_node="${ACTIVE_NODE#*://}"
+    local host port
+
+    if [[ "$clean_node" == *:* ]]; then
+        host="${clean_node%%:*}"
+        port="${clean_node##*:}"
+    else
+        host="$clean_node"
+        port="18081"
+    fi
+
+    if [ "$action" = "stop" ]; then
+        sudo pkill -f "socat.*18081" 2>/dev/null || true
+        return 0
+    fi
+
+    # Only start for non-local nodes when not already running
+    if [ "$host" = "127.0.0.1" ] || [ "$host" = "localhost" ]; then
+        return 0
+    fi
+    pgrep -f "socat.*18081" >/dev/null 2>&1 && return 0
+
+    if [[ "$host" == *.onion ]]; then
+        sudo socat TCP-LISTEN:18081,bind=127.0.0.1,fork SOCKS4A:127.0.0.1:"$host":"$port",socksport=9050 \
+            >/dev/null 2>>/tmp/socat_18081.log &
+    else
+        sudo socat TCP-LISTEN:18081,bind=127.0.0.1,fork TCP:"$host":"$port" \
+            >/dev/null 2>>/tmp/socat_18081.log &
+    fi
+}
 
 while true; do
     if [ -f "$NODE_CACHE_FILE" ]; then
@@ -24,26 +55,33 @@ while true; do
         MASTER_CURL="curl -m 15 -s -f"
     fi
 
-    # Check node status
-    if $MASTER_CURL "http://$ACTIVE_NODE/get_info" > /dev/null || [ "$ACTIVE_NODE" = "127.0.0.1:18081" ]; then
+    # Helper to test both http and https on ACTIVE_NODE
+    node_responds() {
+        [ "$ACTIVE_NODE" = "127.0.0.1:18081" ] && return 0
+        $MASTER_CURL "http://$ACTIVE_NODE/get_info" > /dev/null 2>&1 && return 0
+        $MASTER_CURL "https://$ACTIVE_NODE/get_info" > /dev/null 2>&1 && return 0
+        return 1
+    }
+
+    # Check node status (tries http then https, with a 10s retry on both)
+    if node_responds; then
         NODE_UP=true
     else
         # Pause 10 seconds to account for network spikes/quirks
         sleep 10
-        
-        # Confirmation check: only flag as down if it fails twice
-        if $MASTER_CURL "http://$ACTIVE_NODE/get_info" > /dev/null; then
+
+        # Confirmation check: only flag as down if both http and https fail twice
+        if node_responds; then
             NODE_UP=true
         else
             NODE_UP=false
         fi
     fi
-    
-    # used later (doesn't matter that it may not be up)
-    CURRENT_NODE_STATE="$NODE_UP"
 
     # If node is DOWN
     if [ "$NODE_UP" = false ]; then
+        # Stop SOCAT
+        set_socat_bridge stop
         
         # Drop frontend marker
         sudo touch /var/www/html/monero.down && sudo chown www-data:www-data /var/www/html/monero.down
@@ -86,7 +124,11 @@ while true; do
                     sudo touch /run/lock/monero_user_intervened.flag
                     clear
 
-                    sudo bash /usr/local/bin/os/reconfigure_monero || exit 1
+                    if [ -d "/mnt/sallyport/watch_monero" ] && [ "$(find "/mnt/sallyport/watch_monero" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)" -gt 0 ]; then
+                        sudo bash /usr/local/bin/os/reconfigure_monero || exit 1
+                    else
+                        sudo bash /usr/local/bin/os/reconfigure_monero_null || exit 1
+                    fi
                     clear
                     chvt 7
                 ' &
@@ -96,6 +138,8 @@ while true; do
 
     # If node is UP (RECOVERY)
     elif [ "$NODE_UP" = true ]; then
+        # Start SOCAT
+        set_socat_bridge start
         
         if [ -f /var/www/html/monero.down ]; then
             sudo rm -f /var/www/html/monero.down
@@ -111,16 +155,9 @@ while true; do
             #    sudo pkill -9 -f "whiptail" 2>/dev/null || true
             #fi
             
-            if [ "$PREVIOUS_NODE_STATE" = "false" ] && \
-               [ "$CURRENT_NODE_STATE" = "true" ]; then
-            
-                # Node recovered while user was still on the initial popup
-            
-                if [ -f /run/lock/monero_reconfigure.lock ] && \
-                   [ ! -f /run/lock/monero_user_intervened.flag ]; then
-            
-                    sudo pkill -t tty1 -9 -f "whiptail" 2>/dev/null || true
-                fi
+            # Node recovered on its own while sitting at the whiptail prompt on tty1
+            if pgrep -t tty1 -f "whiptail" > /dev/null; then
+                sudo pkill -t tty1 -9 -f "whiptail" 2>/dev/null || true
             fi
             
             if ! pgrep -f "reconfigure_monero" > /dev/null; then
@@ -136,7 +173,6 @@ while true; do
             sudo rm -f /run/lock/monero_user_intervened.flag
         fi
     fi
-    
-    PREVIOUS_NODE_STATE="$CURRENT_NODE_STATE"
+
     sleep 15
 done

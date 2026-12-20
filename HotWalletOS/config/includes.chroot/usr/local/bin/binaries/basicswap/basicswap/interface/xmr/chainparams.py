@@ -14,8 +14,9 @@ params = {
     "rate_ids": {
         "coingecko.com": "monero",
         "kraken.com": "XXMRZUSD",
-        "kucoin.com": "XMR-USDT",
-        "mexc.com": "XMRUSDT",
+        # "kucoin.com": "XMR-USDT",  # delisted
+        "hyperliquid.xyz": "XMR",
+        # "mexc.com": "XMRUSDT",  # delisted 2026-11-13
         # "coinlore.com": "28",  # no per-coin timestamp, used only where CoinPaprika is unreliable
         "coinpaprika.com": "xmr-monero",
         "neroswap.com": "XMR",
@@ -26,7 +27,7 @@ params = {
     "mainnet": {
         "rpcport": 18081,
         "walletrpcport": 18082,
-        "min_amount": 1000000000,
+        "min_amount": XMR_COIN // 1000,  # 0.001
         "max_amount": 10000000 * XMR_COIN,
         "address_prefix": 18,
         "subaddress_prefix": 42,
@@ -34,7 +35,7 @@ params = {
     "testnet": {
         "rpcport": 28081,
         "walletrpcport": 28082,
-        "min_amount": 1000000000,
+        "min_amount": XMR_COIN // 1000,
         "max_amount": 10000000 * XMR_COIN,
         "address_prefix": 18,
         "subaddress_prefix": 42,
@@ -42,7 +43,7 @@ params = {
     "regtest": {
         "rpcport": 18081,
         "walletrpcport": 18082,
-        "min_amount": 1000000000,
+        "min_amount": XMR_COIN // 1000,
         "max_amount": 10000000 * XMR_COIN,
         "address_prefix": 18,
         "subaddress_prefix": 42,

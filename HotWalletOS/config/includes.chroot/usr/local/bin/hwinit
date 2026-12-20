@@ -200,6 +200,12 @@ sudo bash /usr/local/bin/os/spinup_monero || true
 echo "Searching for Bitcoin Wallets..."
 sudo bash /usr/local/bin/os/import_bitcoin || true
 
+echo "Searching for Ethereum Wallets..."
+sudo bash /usr/local/bin/os/import_ethereum || true
+
+echo "Searching for USDC Wallets..."
+sudo bash /usr/local/bin/os/import_usdc || true
+
 echo "Getting Balances..."
 sudo bash /usr/local/bin/os/get_crypto_balances || true
 

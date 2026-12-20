@@ -36,6 +36,7 @@ from .util import (
     TemporaryError,
 )
 from .util.network import (
+    RequestDeadline,
     is_public_ip_address,
     is_public_url,
     is_url_scheme_allowed,
@@ -92,44 +93,6 @@ class PublicHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._create_connection = create_public_connection
-
-
-class RequestDeadline:
-    # Shuts the request's sockets down when time is up, so a server trickling
-    # the headers or body can't hold the read open past the deadline.
-    def __init__(self, seconds: float):
-        self.lock = threading.Lock()
-        self.socks = []
-        self.expired = False
-        self.timer = threading.Timer(seconds, self.expire)
-
-    def __enter__(self):
-        self.timer.start()
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self.timer.cancel()
-        if self.expired:
-            raise TimeoutError("URL read timed out.") from exc
-
-    def track(self, sock) -> None:
-        with self.lock:
-            self.socks.append(sock)
-            if self.expired:
-                shutdown_socket(sock)
-
-    def expire(self) -> None:
-        with self.lock:
-            self.expired = True
-            for sock in self.socks:
-                shutdown_socket(sock)
-
-
-def shutdown_socket(sock) -> None:
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
 
 
 class DeadlineHandlerMixin:
@@ -265,7 +228,9 @@ class BaseApp(DBMethods):
             self.delay_event.set()
 
     def openLogFile(self):
-        self.fp = open(os.path.join(self.data_dir, "basicswap.log"), "a")
+        self.fp = open(
+            os.path.join(self.data_dir, "basicswap.log"), "a", encoding="utf-8"
+        )
 
     def prepareLogging(self):
         logging.setLoggerClass(BSXLogger)
@@ -465,7 +430,7 @@ class BaseApp(DBMethods):
     )
 
     def is_transient_error(self, ex) -> bool:
-        if isinstance(ex, TemporaryError):
+        if isinstance(ex, (TemporaryError, TimeoutError)):
             return True
         if isinstance(ex, socks.ProxyError):
             return True
@@ -503,6 +468,7 @@ class BaseApp(DBMethods):
         timeout: int = 120,
         headers={},
         check_public: bool = False,
+        data: bytes | None = None,
     ) -> bytes:
         if not is_url_scheme_allowed(url):
             raise ValueError("Unsupported URL scheme.")
@@ -537,7 +503,7 @@ class BaseApp(DBMethods):
         opener = urllib.request.build_opener(*build_args)
         if headers is None:
             opener.addheaders = [("User-agent", "Mozilla/5.0")]
-        request = urllib.request.Request(url, headers=headers)
+        request = urllib.request.Request(url, data=data, headers=headers)
         with deadline, opener.open(request, timeout=timeout) as response:
             return read_response(response, READ_URL_MAX_BYTES)
 
@@ -568,12 +534,13 @@ class BaseApp(DBMethods):
             )
         )
 
-    def torControl(self, query):
-        try:
-            command = 'AUTHENTICATE "{}"\r\n{}\r\nQUIT\r\n'.format(
-                self.tor_control_password, query
-            ).encode("utf-8")
-            c = socket.create_connection((self.tor_proxy_host, self.tor_control_port))
+    def torRequest(self, query) -> bytearray:
+        command = 'AUTHENTICATE "{}"\r\n{}\r\nQUIT\r\n'.format(
+            self.tor_control_password, query
+        ).encode("utf-8")
+        with socket.create_connection(
+            (self.tor_proxy_host, self.tor_control_port), timeout=10
+        ) as c:
             c.send(command)
             response = bytearray()
             while True:
@@ -581,10 +548,14 @@ class BaseApp(DBMethods):
                 if not rv:
                     break
                 response += rv
-            c.close()
-            return response
+        return response
+
+    def torControl(self, query, log_errors: bool = True):
+        try:
+            return self.torRequest(query)
         except Exception as e:
-            self.log.error(f"torControl {e}")
+            if log_errors:
+                self.log.error(f"torControl {e}")
             return
 
     def getTime(self) -> int:

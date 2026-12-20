@@ -1,1 +1,18 @@
-total=$(curl -s "https://monero.fail/api/v1/nodes/" | jq '.pages'); for page in $(seq 1 $total); do curl -s "https://monero.fail/api/v1/nodes/?page=$page"; done | jq -s -r '[.[].nodes[]] | [.[] | select((.is_tor != true) and .available == true and (.url | endswith(":18081")))] | sort_by(.last_height) | reverse | .[0].url'
+total=$(curl -s "https://monero.fail/api/v1/nodes/" | jq -r '.pages // 0')
+for page in $(seq 1 "$total"); do
+  curl -s "https://monero.fail/api/v1/nodes/?page=$page"
+done | jq -s -r '
+  def to_epoch: sub("\\.[0-9]+"; "") + "Z" | fromdateiso8601;
+  (now - 7200) as $cutoff
+  | [.[].nodes[]
+      | select(
+          .is_tor == false and (.is_i2p != true) and .available == true
+          and ((.url | startswith("http://")) or (.url | startswith("https://")))
+          and (.url | endswith(":18081"))
+          and .fail_reason == null
+          and .datetime_checked != null and ((.datetime_checked | to_epoch) >= $cutoff)
+        )
+    ]
+  | sort_by([(.datetime_failed // .datetime_entered), -(.last_height // 0)])
+  | .[0].url // empty
+'

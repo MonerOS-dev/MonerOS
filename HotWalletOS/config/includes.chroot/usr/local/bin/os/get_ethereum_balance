@@ -1,0 +1,122 @@
+#!/bin/bash
+export PATH=/usr/bin:/bin:/usr/local/bin
+
+BASE_DIR="/mnt/sallyport/watch_ethereum"
+BACKEND_DIR="/var/www/backend/Ethereum"
+TOR_SOCKS="127.0.0.1:9050"
+
+RPC_ENDPOINTS=(
+    "https://ethereum-rpc.publicnode.com"
+    "https://rpc.ankr.com/eth"
+    "https://cloudflare-eth.com"
+)
+
+echo "Getting ETH Balance"
+if [ ! -d "$BASE_DIR" ]; then
+    echo "Wallet does not exist. Exiting."
+    exit 0
+fi
+
+# Ensure the backend directory exists
+sudo mkdir -p "$BACKEND_DIR"
+
+fetch_eth_balance_hex() {
+    local addr="$1"
+    local tag="$2"
+    local payload resp result
+
+    payload=$(jq -nc --arg addr "$addr" --arg tag "$tag" \
+        '{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":[$addr,$tag]}')
+
+    for endpoint in "${RPC_ENDPOINTS[@]}"; do
+        resp=$(curl -fsS --max-time 15 \
+            --socks5-hostname "$TOR_SOCKS" \
+            -H "Content-Type: application/json" \
+            -d "$payload" \
+            "$endpoint" 2>/dev/null || true)
+
+        [ -z "$resp" ] && continue
+        result=$(printf '%s' "$resp" | jq -r '.result // empty' 2>/dev/null || true)
+        if [[ "$result" =~ ^0x[0-9a-fA-F]+$ ]]; then
+            printf '%s\n' "$result"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+for dir in "$BASE_DIR"/*/; do
+    [ -d "$dir" ] || continue
+
+    if [ -f "${dir}watch_info.txt" ]; then
+        ADDR_ID=$(basename "$dir")
+        ADDR=$(grep -E '^ADDRESS:' "${dir}watch_info.txt" | awk '{print $2}' | tr -d '\r')
+        [ -z "$ADDR" ] && ADDR="$ADDR_ID"
+
+        if [[ ! "$ADDR" =~ ^0x[0-9a-fA-F]{40}$ ]]; then
+            echo "Skipping invalid address in $ADDR_ID"
+            continue
+        fi
+
+        echo "--------------------------------------------------"
+        echo "Processing: $ADDR_ID"
+
+        LATEST_HEX=""
+        PENDING_HEX=""
+
+        # --- RETRY LOGIC START ---
+        for i in {1..3}; do
+            LATEST_HEX=$(fetch_eth_balance_hex "$ADDR" "latest" || true)
+            PENDING_HEX=$(fetch_eth_balance_hex "$ADDR" "pending" || true)
+
+            if [[ "$LATEST_HEX" =~ ^0x[0-9a-fA-F]+$ ]] && [[ "$PENDING_HEX" =~ ^0x[0-9a-fA-F]+$ ]]; then
+                break
+            fi
+
+            echo "Attempt $i failed for $ADDR_ID, retrying..."
+            sleep 1
+        done
+        # --- RETRY LOGIC END ---
+
+        if [[ ! "$LATEST_HEX" =~ ^0x[0-9a-fA-F]+$ ]]; then
+            LATEST_HEX="0x0"
+        fi
+        if [[ ! "$PENDING_HEX" =~ ^0x[0-9a-fA-F]+$ ]]; then
+            PENDING_HEX="$LATEST_HEX"
+        fi
+
+        # Match the script's pattern:
+        # _balance  = pending/expected balance
+        # _unlocked = confirmed/latest balance
+        TOTAL_EXPECTED=$(python3 - "$PENDING_HEX" <<'PY'
+import sys
+wei = int(sys.argv[1], 16)
+print(f"{wei / 10**18:.8f}")
+PY
+)
+        ACTUALLY_SPENDABLE=$(python3 - "$LATEST_HEX" <<'PY'
+import sys
+wei = int(sys.argv[1], 16)
+print(f"{wei / 10**18:.8f}")
+PY
+)
+
+        [ -z "$TOTAL_EXPECTED" ] && TOTAL_EXPECTED="0.00000000"
+        [ -z "$ACTUALLY_SPENDABLE" ] && ACTUALLY_SPENDABLE="0.00000000"
+
+        # Save results to backend web directories
+        printf "%s" "$TOTAL_EXPECTED" | sudo tee "${BACKEND_DIR}/${ADDR_ID}_balance.txt" > /dev/null
+        printf "%s" "$ACTUALLY_SPENDABLE" | sudo tee "${BACKEND_DIR}/${ADDR_ID}_unlocked.txt" > /dev/null
+
+        sudo chown www-data:www-data "${BACKEND_DIR}/${ADDR_ID}_balance.txt" "${BACKEND_DIR}/${ADDR_ID}_unlocked.txt"
+        sudo chmod 644 "${BACKEND_DIR}/${ADDR_ID}_balance.txt" "${BACKEND_DIR}/${ADDR_ID}_unlocked.txt"
+
+        echo "Saved Total Balance (_balance): $TOTAL_EXPECTED"
+        echo "Saved Spendable Balance (_unlocked): $ACTUALLY_SPENDABLE"
+    fi
+done
+
+echo "--------------------------------------------------"
+echo "All Ethereum balances updated."
+sleep 1

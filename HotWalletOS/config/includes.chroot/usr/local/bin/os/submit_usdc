@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+set -u
+
+# --- 1. REMAP ANSI PALETTE & WHIPTAIL COLORS ---
+export TERM=linux
+if [ "$TERM" = "linux" ]; then
+    # Color 4 (Blue) -> Bright Red (#ff0000)
+    echo -ne "\e]P4ff0000"
+    # Color 7 (Lightgray) -> Pure White
+    echo -ne "\e]P7ffffff"
+    clear
+fi
+
+export NEWT_COLORS='
+  root=black,black
+  window=red,black
+  shadow=black,black
+  border=red,black
+  title=red,black
+  textbox=white,black
+  label=white,black
+  listbox=white,black
+  actlistbox=black,red
+  button=white,black
+  actbutton=black,white
+  entry=white,black
+'
+
+# --- Configuration ---
+BASE_DIR="/mnt/sallyport/watch_usdc"
+ARC_RPC_URL="${ARC_RPC_URL:-https://rpc.mainnet.arc.io}"
+LOG_FILE="/tmp/logs/submit_usdc.log"
+
+# --- Debug Mode ---
+DEBUG=true
+
+# Counters
+S_COUNT=0
+F_COUNT=0
+
+mkdir -p "$(dirname "$LOG_FILE")"
+
+log_msg() {
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"
+}
+
+echo "Submitting signed Arc USDC Transactions via RPC..."
+echo "=================================================="
+
+# 1. Find and sort all signed JSON transactions by timestamp
+while IFS= read -r TX_PATH; do
+    [ -z "$TX_PATH" ] && continue
+
+    DIR=$(dirname "$TX_PATH")
+    SIGNED_FILE=$(basename "$TX_PATH")
+
+    ID_PART="${SIGNED_FILE#signed_tx_}"
+    ID_PART="${ID_PART%.json}"
+
+    UNSIGNED_FILE="unsigned_tx_${ID_PART}.json"
+    SIGNED_RECORD_FILE="${DIR}/signed_record_${ID_PART}"
+    ADDR_ID=$(basename "$DIR")
+
+    if [ "$DEBUG" = true ]; then
+        echo "------------------------------------------------"
+        echo "Processing: $SIGNED_FILE ($ADDR_ID)"
+    fi
+
+    if [ ! -f "$TX_PATH" ]; then
+        echo "[FAILED] $SIGNED_FILE ($ADDR_ID) - Transaction file missing or modified mid-process"
+        ((F_COUNT++))
+        continue
+    fi
+
+    # 2. Extract ordered raw signed transactions from JSON
+    RAW_TXS=$(python3 - "$TX_PATH" 2>/dev/null <<'PY'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+txs = data.get("transactions", [])
+if not isinstance(txs, list) or not txs:
+    sys.exit(1)
+
+for item in txs:
+    raw = item.get("raw_tx") or item.get("rawTransaction") or item.get("hex") or ""
+    raw = str(raw).strip()
+    if raw and not raw.startswith("0x"):
+        raw = "0x" + raw
+    if not raw:
+        sys.exit(1)
+    print(raw)
+PY
+)
+
+    if [ $? -ne 0 ] || [ -z "$RAW_TXS" ]; then
+        echo "[FAILED] $SIGNED_FILE (JSON Parse Error)"
+        log_msg "ERROR: Could not parse signed transactions from $SIGNED_FILE"
+        ((F_COUNT++))
+        continue
+    fi
+
+    mapfile -t TX_ARRAY <<< "$RAW_TXS"
+    ALL_TX_OK=true
+    BROADCAST_HASHES=()
+    LAST_ERR=""
+
+    # 3. Broadcast each transaction sequentially (preserves nonce order)
+    for RAW_HEX in "${TX_ARRAY[@]}"; do
+        ATTEMPT=1
+        MAX_ATTEMPTS=3
+        RETRY_DELAY=15
+        TX_OK=false
+
+        while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+            if [ "$DEBUG" = true ] && [ "$ATTEMPT" -gt 1 ]; then
+                echo "Attempt $ATTEMPT of $MAX_ATTEMPTS..."
+            fi
+
+            RAW_RPC_OUT=$(curl -sS --max-time 20 \
+                --socks5-hostname "127.0.0.1:9050" \
+                -A "MonerOS-ArcSubmit/1.0" \
+                -H "Content-Type: application/json" \
+                -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"$RAW_HEX\"]}" \
+                "$ARC_RPC_URL" 2>&1)
+            CURL_EXIT=$?
+
+            if [ "$CURL_EXIT" -ne 0 ]; then
+                RESPONSE="ERROR: curl exit $CURL_EXIT - $RAW_RPC_OUT"
+                RPC_EXIT=1
+            else
+                RESPONSE=$(python3 - "$RAW_RPC_OUT" 2>&1 <<'PY'
+import json, sys
+
+raw = sys.argv[1].strip()
+try:
+    data = json.loads(raw)
+except Exception as exc:
+    print(f"ERROR: Invalid JSON response ({exc}): {raw[:300]}")
+    sys.exit(1)
+
+if "error" in data:
+    err = data["error"]
+    msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+    print(f"ERROR: {msg}")
+    sys.exit(1)
+
+tx_hash = data.get("result", "")
+if not isinstance(tx_hash, str) or not tx_hash.startswith("0x"):
+    print(f"ERROR: Unexpected RPC result: {data}")
+    sys.exit(1)
+
+print(tx_hash)
+PY
+)
+                RPC_EXIT=$?
+            fi
+
+            CLEAN_RESP=$(printf '%s' "$RESPONSE" | tr '\n' ' ')
+            if [ "$DEBUG" = true ]; then
+                echo "RPC Response: $CLEAN_RESP"
+            fi
+
+            if [ "$RPC_EXIT" -eq 0 ] && [[ "$CLEAN_RESP" =~ ^0x[0-9a-fA-F]{64}$ ]]; then
+                BROADCAST_HASHES+=("$CLEAN_RESP")
+                TX_OK=true
+                break
+            else
+                LAST_ERR="$CLEAN_RESP"
+                echo "[FAILED ATTEMPT $ATTEMPT] $SIGNED_FILE ($LAST_ERR)"
+                if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+                    sleep "$RETRY_DELAY"
+                    ((ATTEMPT++))
+                else
+                    break
+                fi
+            fi
+        done
+
+        if [ "$TX_OK" = false ]; then
+            ALL_TX_OK=false
+            break
+        fi
+    done
+
+    if [ "$ALL_TX_OK" = true ]; then
+        HASH_SUMMARY=$(printf '%s, ' "${BROADCAST_HASHES[@]}")
+        HASH_SUMMARY="${HASH_SUMMARY%, }"
+
+        echo "[OK] $SIGNED_FILE | TX HASH(ES): $HASH_SUMMARY"
+        log_msg "SUCCESS: $SIGNED_FILE | TX HASH(ES): $HASH_SUMMARY"
+        ((S_COUNT++))
+
+        if [ -f "$SIGNED_RECORD_FILE" ]; then
+            RECORD_CONTENT=$(cat "$SIGNED_RECORD_FILE")
+        else
+            RECORD_CONTENT="No saved record details found for this transaction."
+        fi
+
+        whiptail --title " Broadcast Successful " \
+                 --msgbox "Arc USDC Transaction Submitted!\n\nTX Hash: $HASH_SUMMARY\n\n$RECORD_CONTENT" 0 0
+        clear
+
+        rm -f "$TX_PATH" "$SIGNED_RECORD_FILE"
+        [ -f "$DIR/$UNSIGNED_FILE" ] && rm -f "$DIR/$UNSIGNED_FILE"
+    else
+        echo "[FINAL FAILURE] $SIGNED_FILE"
+        log_msg "FAILED: $SIGNED_FILE | Error: $LAST_ERR"
+        ((F_COUNT++))
+    fi
+
+    sleep 1
+done < <(find "$BASE_DIR" -type f -name "signed_tx_*.json" | sort -t '_' -k3 -n)
+
+echo "=================================================="
+echo "TRANSACTION PROCESSING LOOP EXHAUSTED"
+if [ "$F_COUNT" -eq 0 ]; then
+    echo "SUMMARY_SUCCESS: All $S_COUNT signed transactions successfully submitted."
+else
+    echo "SUMMARY_FAILURE: Execution finished with errors. Success Count: $S_COUNT, Failure Count: $F_COUNT"
+fi
+
+sleep 5
+clear

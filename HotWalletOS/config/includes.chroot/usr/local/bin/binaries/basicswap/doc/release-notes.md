@@ -1,3 +1,216 @@
+0.19.6
+==============
+
+**SMSG**
+- Messages between nodes at the new protocol version use SMSG 2.3, if Particl
+  Core is version 27.2.7 or newer.
+- BasicSwap builds its SMSG messages itself.  A background thread computes their proof of
+  work and sends them from a queue kept in the database, so a send survives a restart.
+- The proof of work tries up to 10,000,000 nonces, decodes targets as Particl does, and is
+  carried by copies forwarded to Nostr and SimpleX.
+- `smsg_max_send_work` (default 127) caps the work a free message may need, and is set in
+  particld at startup.  Messages sent through a portal into SMSG are hashed to the
+  portal's difficulty, within that cap and twice particld's own.
+- `smsg_pow_without_smsg` set to false skips the proof of work for messages that don't
+  go to SMSG.
+- SMSG payload version 1, the paths for a particld too old for payload version 2, and the
+  `smsg_add_to_outbox` setting are removed.
+- Connection requests are accepted only for this node's own offers, and routes without
+  links expire.
+- A new database on a Particl wallet that already has the SMSG keys account reuses that
+  account, instead of failing on the first SMSG address.
+
+**Secret-hash swaps**
+- The seller redeems the participate txn only with a margin left before its refund
+  unlocks, and offers and accepts check that the lock leaves room for it.
+- The secret is read from the redeem's scriptSig bytes.
+- A failed initiate txn redeem is tried again while the txn is unspent.
+- For the buyer, a participate txn spend without the secret counts as a refund only when
+  it is the node's own refund txn, and a redeemed or refunded participate txn no longer
+  falls back to confirmed.
+
+**Adaptor-sig swaps**
+- Lock tx b's output index is updated when its txid changes.
+- Particl blind lock tx b and its spend pay the swap's fee rate.
+- Abandoning a bid needs debug mode once a lock tx exists, and the abandon texts say
+  nothing is refunded.
+
+**EVM swaps**
+- Bids and accepts wait while the network fee is above the coin's maximum fee per gas.
+- The gas drip sends what the claim must hold, with room for the base fee to rise for four
+  full blocks before the claim, and the refund reserve is priced at the configured fee cap.
+- The early refund keeps to the fee cap until its last two margins before the deadline.
+- RPC replies without a chain id or result, or with short `eth_call` data, are retried
+  instead of failing the swap, and responses are read up to 8 MB.
+- Smart Buy sizes the EVM pair's redeem fee for coins other than Monero.
+- The fee preview for XMR-EVM offers is fixed, and the lock period minimum follows
+  `min_sequence_lock_seconds`.
+
+**Electrum**
+- Server heights and scripthash statuses are checked, and a server sending bad ones is
+  dropped.
+- Fee estimates above `high_feerate` or that aren't numbers are refused, and estimates
+  below the hard minimum are raised to it.  After an error reply the cached rate is used,
+  otherwise the action is retried later.
+- A lock tx that can't be read is not found this pass, instead of being taken as a lock
+  tx with no output.
+- Litecoin MWEB integrating txs are parsed correctly.
+
+**Offers and AMM**
+- Coins have their own minimum offer amounts: 0.0005 BTC; 0.01 LTC, DASH and DCR; 1 PART,
+  PIVX, NMC, FIRO, DOGE and WOW.  XMR, BCH, ETH, USDC and USDT keep theirs.  Offers below
+  a minimum are refused, those received from other nodes included.  `createoffers` skips
+  a template whose amount is below its coin's minimum and raises a smaller `amount_step`
+  to it.
+- `min_amount` in a coin's `chainclients` settings, in whole coins, replaces its minimum.
+- A revoked offer is marked revoked locally straight away, so revoking works on Nostr and
+  SimpleX too.
+- Editing an offer's auto-accept strategy and archiving an offer work again.
+- Auto-accept counts a known identity's swaps in both roles.
+- Each AMM offer template sends its offers from one SMSG address: `createoffers` creates it
+  on the template's first post and saves it in the template (`"address": "static"`, the
+  new default).  A template saved with `"auto"` keeps a new address per offer; one without
+  an `address` key becomes static.
+- Bids reuse the address last used with the same maker.  The offer page preselects it, and
+  a new address can still be chosen, in bulk and multi bids too.
+- `/identities` lists known identities by successful swaps, `/identities/mine` this node's
+  own addresses, and an identity's page lists the interactions with it.
+- Delayed auto-accept bids, and bids still being received, are capped per offer and per
+  sender.  At an offer's cap, a known bidder's bid takes the place of an unknown
+  address's waiting bid.
+- The AMM revokes and reposts an offer whose rate drifts from its template by more than
+  `revoke_drift_percent` (default the larger of `ratetweakpercent` and 1, 0 for the
+  static, only and minrate modes).  `rate_max_age_seconds` (60-3600, default 120) sets the
+  oldest price it uses.  The add and edit offer dialogs are split into steps and use each
+  coin's minimum amount.
+- Prices are fetched on demand when stale and the background fetch pauses after 15
+  minutes without a price read.
+- Price requests over Tor time out after 15 seconds instead of 5.
+
+**Security and robustness**
+- BasicSwap refuses to start with coincurve older than 21.0.6.
+- A bid's `proof_address` longer than 128 characters is refused.
+- UI websocket clients get send queues and a cap (`ws_max_clients`), and HTTP headers
+  are capped.
+- Nostr relays get a handshake limit, are dropped on an oversized frame and send from
+  their own queues; event pubkeys are length checked.
+- RPC calls get a total deadline of twice their timeout.
+- Kept RPC connections are closed when their thread exits and before a daemon is stopped,
+  so Litecoin Core no longer waits up to 30 seconds for them to time out when it stops.
+- A clearsigned hash file with an unescaped dash line in its signed text is refused.
+- Pages shown before login carry no swap, offer or bid counts.
+- Message event log rows, and received bids that were never accepted, are pruned.
+- Each expiry step runs on its own, so one failing no longer stops the others.
+- `basicswap-prepare` imports a signer's key again when the keyring lacks one of its
+  listed keys.
+
+**Daemon updates**
+- Particl Core 27.2.7.2,
+- Bitcoin Core 31.3 (legacy 29.5), and
+- Dash Core 24.0.5.
+
+
+0.19.5
+==============
+
+- Update secp256k1 and coincurve dependencies.
+
+
+0.19.4
+==============
+
+**EVM swaps**
+- A new swap type trades Ethereum (ETH), USDT0 on Stable and USDC on Arc against Monero or
+  any other non-EVM coin.  The EVM side locks its coin in a contract: SwapCreator on
+  Ethereum, a per-swap escrow address from SwapFactory on Stable and Arc.  The other coin
+  follows with its lock, as coin B does in an adaptor-sig swap.
+- EVM coins connect to an external JSON-RPC node, with no core to download.
+  `basicswap-prepare --withcoins=ethereum` (or `--addcoin=`; also `stable` and `arc`) sets
+  a coin up with default public nodes and failover, and `ETH_RPC_URL`, `STABLE_RPC_URL` or
+  `ARC_RPC_URL` points it at another node.  The settings page takes the RPC URL, automatic
+  node selection and a maximum fee per gas.
+- `basicswap-prepare` prints each EVM account's private key when it sets the coin up, for
+  import into an EVM wallet such as MetaMask.
+- Minimum amounts are 0.005 ETH, 1 USDT0 and 1 USDC.  A lock counts after 4 confirmations
+  on Ethereum, 2 on Stable and 1 on Arc.
+- Offers, bids and accepts check the follower coin's balance, including its lock fee.
+- The bid page shows the confirmations of an EVM swap's txs.
+
+**Adaptor-sig swaps**
+- Particl blind and anon coin B locks are found however many txs pay the lock address,
+  and an output of another type paying it is skipped instead of failing the lookup.
+- A reverse bid accepted later by auto-accept is sized from its own side.
+- A bid at an offer's minimum is no longer trimmed below it to match the rate.
+
+**Monero**
+- Offers are posted and bids accepted only when both coins' wallets are ready, Monero and
+  Wownero included.
+- A `get_address` timeout no longer reopens the wallet, and a wallet that fails to open
+  for a moment is no longer created again.
+
+**Fees**
+- A per-coin "Offer Fee Rate Increase (%)" setting raises the coin's fee rate in offers
+  from the form, the API and the AMM.
+- Electrum fee estimates keep their fraction.  When the server has no estimate, the last
+  one is used, otherwise the action is retried later, instead of falling back to 1 sat/vB.
+- A reverse offer's lock chain fee rate no longer falls back to the default after a
+  `fee_from_conf` error.
+
+**Offers and AMM**
+- A coin's minimum and maximum amounts are inclusive, and `/json/coins` returns them.
+- `createoffers` uses each coin's minimum instead of a fixed 0.001, and caps an offer at
+  each coin's maximum, skipping one that can't fit.
+- `fixed_total` templates count the fills of revoked offers, so they stop reposting once
+  sold out.
+- Smart Buy plans again when an offer in the book is revoked.
+- For an offer from Monero or Wownero, the AMM keeps the lock tx fee the offer is checked
+  against in reserve.  `/json/offerfeeestimate` returns that fee when given an `amount`.
+
+**SMSG**
+- Offer and bid receiving addresses that nothing live uses are disabled in batches, so
+  particld's key count stops growing and unlocking the wallet scans less.
+- Receive flags are checked against particld at startup, since a crash undoes the changes
+  particld made since it started.
+- Disabling an address no longer adds a missing key back.
+
+**Tor**
+- Startup waits for Tor before setting up the coins, so the Monero remote daemon check
+  goes through it.
+- The Tor page creates an onion service for the web UI, API and WebSocket ports, with
+  client keys required by default.  Each key is shown once, as a QR code.  A client
+  password must be set first.
+
+**UI**
+- The adaptor-sig bid page is redesigned.
+- After a wrong password the unlock page takes a new form token, so the next try works
+  without a reload.
+
+**Rates**
+- Hyperliquid mark prices are added.
+- KuCoin is no longer used for XMR, nor MEXC for XMR and DASH (delisted).
+
+**Logging**
+- The log file is written as UTF-8.
+- Message errors log a short message id, and protocol refusals and temporary API errors
+  log without a traceback.
+
+**Fixes**
+- Decred's lookup of a confirmed tx by hash reads the wallet tx, not its first output.
+
+**Docker**
+- The venv, git data and caches are kept out of the Docker build context.
+
+**basicswap-prepare (0.19.3 -> 4)**
+- `--upgradecores`, which `bsx-update` runs, skips EVM coins instead of failing.
+- `--addcoin` of an EVM coin turned off with `--disablecoin` enables it again as an EVM
+  coin, instead of as a managed daemon.
+
+**Upgrade notes**
+- The database is upgraded to version 43 on the first start, adding the EVM swap tables.
+- The adaptor-sig and secret-hash protocols are unchanged, so swaps with 0.19.2 work as
+  before.  EVM swaps are protocol version 1 and need both sides on at least 0.19.3.
+
+
 0.19.2
 ==============
 

@@ -1,0 +1,146 @@
+#!/bin/bash
+set -euo pipefail
+shopt -s nullglob
+
+# Check for root privileges
+if [[ $EUID -ne 0 ]]; then
+   echo "FAILURE: This script must be run as root (use sudo)"
+   exit 1
+fi
+
+BASE_DIR="/mnt/sallyport/watch_usdc"
+TOR_SOCKS="127.0.0.1:9050"
+USDC_CONTRACT="0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+
+# Public Ethereum mainnet JSON-RPC endpoints queried over Tor
+RPC_ENDPOINTS=(
+    "https://ethereum-rpc.publicnode.com"
+    "https://rpc.ankr.com/eth"
+    "https://cloudflare-eth.com"
+)
+
+echo "Importing / syncing USDC watch addresses over Tor"
+if [ ! -d "$BASE_DIR" ]; then
+    echo "Wallet directory does not exist. Exiting."
+    exit 0
+fi
+
+SUBDIR_COUNT=$(find "$BASE_DIR" -mindepth 1 -maxdepth 1 -type d | wc -l)
+if [ "$SUBDIR_COUNT" -eq 0 ]; then
+    echo "Wallet directory does not contain any addresses. Exiting."
+    exit 0
+fi
+
+# Verify Tor SOCKS proxy is reachable before making external RPC requests
+if ! curl -fsS --max-time 8 --socks5-hostname "$TOR_SOCKS" "https://check.torproject.org/api/ip" >/dev/null 2>&1; then
+    echo "ERROR: Tor SOCKS proxy at $TOR_SOCKS is not reachable."
+    exit 1
+fi
+
+rpc_call() {
+    local method="$1"
+    local params="$2"
+    local payload resp result attempt endpoint
+
+    payload=$(jq -nc --arg method "$method" --argjson params "$params" \
+        '{"jsonrpc":"2.0","id":1,"method":$method,"params":$params}')
+
+    for attempt in 1 2 3; do
+        for endpoint in "${RPC_ENDPOINTS[@]}"; do
+            resp=$(curl -fsS --max-time 15 \
+                --socks5-hostname "$TOR_SOCKS" \
+                -H "Content-Type: application/json" \
+                -d "$payload" \
+                "$endpoint" 2>/dev/null || true)
+
+            [ -z "$resp" ] && continue
+            result=$(printf '%s' "$resp" | jq -r '.result // empty' 2>/dev/null || true)
+            if [ -n "$result" ] && [ "$result" != "null" ]; then
+                printf '%s\n' "$result"
+                return 0
+            fi
+        done
+        sleep 2
+    done
+
+    return 1
+}
+
+# Fetch current base fee / gas price once per run via Tor
+GAS_PRICE_HEX=$(rpc_call "eth_gasPrice" "[]" || true)
+BLOCK_NUM_HEX=$(rpc_call "eth_blockNumber" "[]" || true)
+
+if [ -z "$GAS_PRICE_HEX" ]; then
+    echo "WARNING: Could not fetch current gas price over Tor."
+fi
+
+for dir in "$BASE_DIR"/*/; do
+    if [ -f "${dir}watch_info.txt" ]; then
+        CLEAN_DIR="${dir%/}"
+        ADDR_FOLDER=$(basename "$CLEAN_DIR")
+
+        echo "--------------------------------------------------"
+        echo "Processing Folder: $ADDR_FOLDER"
+
+        ADDR=$(grep -E '^ADDRESS:' "${dir}watch_info.txt" | awk '{print $2}' | tr -d '[:space:]')
+        if [[ ! "$ADDR" =~ ^0x[0-9a-fA-F]{40}$ ]]; then
+            echo "WARNING: Invalid or missing ADDRESS in ${dir}watch_info.txt; skipping."
+            continue
+        fi
+
+        WATCH_STATE_FILE="${CLEAN_DIR}/watch_state.json"
+
+        ADDR_PADDED=$(printf '%064s' "${ADDR#0x}" | tr ' ' '0')
+        USDC_BAL_HEX=$(rpc_call "eth_call" "[{\"to\":\"$USDC_CONTRACT\",\"data\":\"0x70a08231${ADDR_PADDED}\"},\"latest\"]" || true)
+        ETH_BAL_HEX=$(rpc_call "eth_getBalance" "[\"$ADDR\",\"latest\"]" || true)
+        NONCE_HEX=$(rpc_call "eth_getTransactionCount" "[\"$ADDR\",\"latest\"]" || true)
+
+        if [ -z "$USDC_BAL_HEX" ] || [ -z "$ETH_BAL_HEX" ] || [ -z "$NONCE_HEX" ]; then
+            echo "WARNING: Failed to query chain state for $ADDR over Tor; continuing to page generation."
+        else
+            python3 - "$ADDR" "$USDC_BAL_HEX" "$ETH_BAL_HEX" "$NONCE_HEX" "${GAS_PRICE_HEX:-0x0}" "${BLOCK_NUM_HEX:-0x0}" "$WATCH_STATE_FILE" <<'PY'
+import datetime
+import json
+import sys
+
+addr, usdc_hex, eth_hex, nonce_hex, gas_hex, block_hex, out_path = sys.argv[1:8]
+
+usdc_raw = int(usdc_hex, 16)
+balance_usdc = f"{usdc_raw / 10**6:.6f}".rstrip("0").rstrip(".") or "0"
+wei_balance = int(eth_hex, 16)
+eth_balance = f"{wei_balance / 10**18:.18f}".rstrip("0").rstrip(".") or "0"
+nonce = int(nonce_hex, 16)
+gas_price_wei = int(gas_hex, 16)
+gas_price_gwei = f"{gas_price_wei / 10**9:.6f}".rstrip("0").rstrip(".") or "0"
+block_number = int(block_hex, 16)
+
+state = {
+    "address": addr,
+    "balance_usdc": balance_usdc,
+    "balance_wei": str(wei_balance),
+    "balance_eth": eth_balance,
+    "nonce": nonce,
+    "gas_price_wei": str(gas_price_wei),
+    "gas_price_gwei": gas_price_gwei,
+    "block_number": block_number,
+    "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(state, f, indent=2)
+    f.write("\n")
+PY
+
+            echo "Updated watch state for $ADDR (nonce: $((16#${NONCE_HEX#0x})))."
+        fi
+
+        echo "Generating transfer page..."
+        bash /usr/local/bin/os/generate_usdc_tx_page "$ADDR"
+    fi
+done
+
+echo "--------------------------------------------------"
+echo "All USDC watch addresses processed."
+
+echo "Submitting pending USDC transactions"
+bash /usr/local/bin/os/submit_usdc

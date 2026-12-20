@@ -13,7 +13,8 @@ params = {
         "coingecko.com": "dash",
         "kraken.com": "DASHUSD",
         "kucoin.com": "DASH-USDT",
-        "mexc.com": "DASHUSDT",
+        "hyperliquid.xyz": "DASH",
+        # "mexc.com": "DASHUSDT",  # delisted 2026-11-13
         # "coinlore.com": "8",  # no per-coin timestamp, used only where CoinPaprika is unreliable
         "coinpaprika.com": "dash-dash",
         # "neroswap.com": N/A  # not listed on neroswap
@@ -30,7 +31,7 @@ params = {
         "key_prefix": 204,
         "hrp": "",
         "bip44": 5,
-        "min_amount": 100000,
+        "min_amount": COIN // 100,  # 0.01
         "max_amount": 10000000 * COIN,
     },
     "testnet": {
@@ -40,7 +41,7 @@ params = {
         "key_prefix": 239,
         "hrp": "",
         "bip44": 1,
-        "min_amount": 100000,
+        "min_amount": COIN // 100,
         "max_amount": 10000000 * COIN,
     },
     "regtest": {

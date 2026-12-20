@@ -13,6 +13,7 @@ params = {
         "coingecko.com": "dogecoin",
         "kraken.com": "XDGUSD",
         "kucoin.com": "DOGE-USDT",
+        "hyperliquid.xyz": "DOGE",
         "mexc.com": "DOGEUSDT",
         # "coinlore.com": "2",  # no per-coin timestamp, used only where CoinPaprika is unreliable
         "coinpaprika.com": "doge-dogecoin",
@@ -28,7 +29,7 @@ params = {
         "key_prefix": 158,
         "hrp": "doge",
         "bip44": 3,
-        "min_amount": 100000,  # TODO increase above fee
+        "min_amount": COIN,
         "max_amount": 10000000 * COIN,
     },
     "testnet": {
@@ -38,7 +39,7 @@ params = {
         "key_prefix": 241,
         "hrp": "tdge",
         "bip44": 1,
-        "min_amount": 100000,
+        "min_amount": COIN,
         "max_amount": 10000000 * COIN,
         "name": "testnet4",
     },

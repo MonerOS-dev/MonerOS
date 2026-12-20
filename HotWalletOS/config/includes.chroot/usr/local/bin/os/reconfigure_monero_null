@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+
+# Sanitize environment to clear PHP/web hook inheritance
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+unset CDPATH
+
+# Suppress kernel spam
+sudo dmesg -n 3
+export TERM=linux
+stty sane
+
+# 1. REMAP ANSI PALETTE
+if [ "$TERM" = "linux" ]; then
+    # Color 4 (Blue) -> Bright Red (#ff0000)
+    echo -ne "\e]P4ff0000" 
+    # Color 7 (Lightgray) -> Pure White
+    echo -ne "\e]P7ffffff" 
+    clear
+fi
+
+# 2. ASSIGN NEWT COLORS
+export NEWT_COLORS='
+  root=black,black
+  window=blue,black
+  shadow=black,black
+  border=blue,black
+  title=blue,black
+  textbox=white,black
+  label=white,black
+  listbox=white,black
+  actlistbox=black,blue
+  button=white,black
+  actbutton=black,white
+  entry=white,black
+'
+
+# run whiptail in a way that allows arrow keys
+run_whiptail() {
+    local ecfile=$(mktemp)
+    script -q -c "$(printf '%q ' "$@"); echo \$? > $ecfile" /dev/null
+    local ec=$(cat "$ecfile")
+    rm -f "$ecfile"
+    return "$ec"
+}
+
+# Restore proper keyboard mode
+sudo loadkeys us
+stty sane -ixon
+
+# No wallet import is required here; BasicSwap can initialize a fresh wallet later against the configured RPC.
+BASE_DIR="/mnt/sallyport/watch_monero"
+if [ ! -d "$BASE_DIR" ] || [ "$(find "$BASE_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)" -eq 0 ]; then
+    echo "No existing Monero wallet addresses found; proceeding with Monero node/RPC setup for later BasicSwap use."
+fi
+
+if df -h | grep -qE '/run/live/medium|/usr/lib/live/mount/medium'; then
+    LIVE_DEV=$(df /run/live/medium 2>/dev/null | tail -n1 | awk '{print $1}')
+    BOOT_DISK=$(lsblk -no PKNAME "$LIVE_DEV" | head -n1)
+else
+    ROOT_DEV=$(df / | tail -n1 | awk '{print $1}')
+    BOOT_DISK=$(lsblk -no PKNAME "$ROOT_DEV" | head -n1)
+fi
+[ -z "$BOOT_DISK" ] && BOOT_DISK=$(lsblk -nro NAME,TYPE | grep 'disk' | head -n1 | awk '{print $1}')
+DISK_PATH="/dev/$BOOT_DISK"
+
+# Launch backend infrastructure configs
+REMOTE_NODE_CFG="/mnt/sallyport/monero_node.cfg"
+NODE_CACHE_FILE="/home/user/monero_node.cfg"
+
+# 1. EXPAND TARGET PARTITION PATH BASED ON ARCHITECTURE
+if [[ "$DISK_PATH" == *"nvme"* || "$DISK_PATH" == *"mmcblk"* ]]; then
+    TARGET_PART4_PATH="${DISK_PATH}p4"
+else
+    TARGET_PART4_PATH="${DISK_PATH}4"
+fi
+
+# 2. EVALUATE SYSTEM SETUP STRATEGY
+RUN_SELF_SETUP=false
+
+# PRE-FLIGHT: Check if a custom remote node configuration already exists to use as an autofill default
+DEFAULT_NODE=""
+if [ -f "$REMOTE_NODE_CFG" ]; then
+    # Read the file and strip any erratic whitespace
+    PRE_EXISTING_NODE=$(cat "$REMOTE_NODE_CFG" | tr -d '[:space:]')
+    if [ -n "$PRE_EXISTING_NODE" ]; then
+        DEFAULT_NODE="$PRE_EXISTING_NODE"
+        echo "Found existing remote node configuration ($DEFAULT_NODE) for autofill."
+    fi
+fi
+
+# --- REMOVED AUTOMATIC BYPASSES: ALWAYS FORCE INTERACTIVE SETUP ---
+sudo mkdir -p /mnt/external
+
+# Space Check on the raw parent block device to see if hosting a local node is viable
+REQUIRED_BYTES=$((200 * 1024 * 1024 * 1024))
+TOTAL_DISK_BYTES=$(lsblk -bno SIZE "$DISK_PATH" | head -n1 | xargs)
+TOTAL_DISK_BYTES=${TOTAL_DISK_BYTES:-0}
+
+# SCENARIO A: STORAGE DEPRIVED (MUST MANUALLY INPUT REMOTE TARGET)
+if [ "$TOTAL_DISK_BYTES" -lt "$REQUIRED_BYTES" ]; then
+    
+    MSG_LOW_SPACE="You do not have enough disk space (250GB+ required) to host a local node.\nYou must manually configure a custom remote node address to proceed or choose to shut down. Using a remote node can be a privacy risk. See Node_Risks.pdf for risk details."
+
+    # Use wrapper ONLY for the button choice box
+    if run_whiptail whiptail --title " Insufficient Space " \
+        --yesno "$MSG_LOW_SPACE" 15 50 --fb \
+        --yes-button "Continue" --no-button "Shutdown"; then
+
+        RUN_SELF_SETUP=false
+
+        while true; do
+            # Check if REMOTE_NODE_CFG exists to set default highlight to Custom (--defaultno)
+            if [ -f "$REMOTE_NODE_CFG" ]; then
+                AUTO_DEFAULT_FLAG="--defaultno"
+            else
+                AUTO_DEFAULT_FLAG=""
+            fi
+
+            if run_whiptail whiptail --title " Remote Node Selection " \
+                --yesno "Would you like to enter a custom remote node address or select a node automatically?" 11 50 --fb \
+                $AUTO_DEFAULT_FLAG \
+                --yes-button "Automatic" --no-button "Custom"; then
+                
+                # Automatic selected (Yes)
+                if run_whiptail whiptail --title " Node Type Selection " \
+                    --yesno "Please select node type. Clearnet is the fastest but will reveal your IP Address. TOR is the recommended option if privacy is a concern. Automatic selections are determined simply by node health and are not vetted by us." 14 50 --fb \
+                    --defaultno \
+                    --yes-button "Clearnet" --no-button "TOR"; then
+                    
+                    # Clearnet selected (Yes)
+                    CLEAN_NODE=$(total=$(curl -s "https://monero.fail/api/v1/nodes/" | jq -r '.pages // 0'); for page in $(seq 1 "$total"); do curl -s "https://monero.fail/api/v1/nodes/?page=$page"; done | jq -s -r '
+  [.[].nodes[]
+    | select(
+        .is_tor == false and (.is_i2p != true) and .available == true
+        and ((.url | startswith("http://")) or (.url | startswith("https://")))
+        and (.url | endswith(":18081"))
+        and (.url | contains("onion") | not)
+        and (.url | contains("i2p") | not)
+        and (.url | contains("[") | not)
+        and .fail_reason == null
+      )
+  ]
+  | sort_by([(.datetime_failed // .datetime_entered), -(.last_height // 0)])
+  | .[0].url // empty
+')
+                else
+                    # TOR selected (No)
+                    CLEAN_NODE=$(total=$(curl -s "https://monero.fail/api/v1/nodes/" | jq -r '.pages // 0'); for page in $(seq 1 "$total"); do curl -s "https://monero.fail/api/v1/nodes/?page=$page"; done | jq -s -r '
+  [.[].nodes[]]
+  | [.[] | select(.is_tor == true and .available == true and (.url | endswith(":18081")))]
+  | sort_by([(.datetime_failed // .datetime_entered), -(.last_height // 0)])
+  | .[0].url // empty
+')
+                fi
+                
+                # Clean up the fetched node to strip any accidental quotes or whitespace
+                CLEAN_NODE=$(echo "$CLEAN_NODE" | tr -d '"' | xargs)
+
+                if [ -n "$CLEAN_NODE" ] && [ "$CLEAN_NODE" != "null" ]; then
+                    echo "$CLEAN_NODE" | sudo tee "$NODE_CACHE_FILE" > /dev/null
+                    break
+                else
+                    whiptail --fb --msgbox "Failed to automatically fetch a node address. Please try again or use custom." 0 0
+                    continue
+                fi
+
+            else
+                # Custom selected (No) -> Run inputbox inside script to handle nested script stdin
+                _node_file=$(mktemp)
+                _ec_file=$(mktemp)
+                
+                script -q -c "whiptail --title \" Remote Node Configuration \" --inputbox \
+                    \"Enter remote node address (e.g., 123.45.67.89:18081 or xyz.com:18081 or xyz.onion:18081):\" 12 50 \
+                    \"$DEFAULT_NODE\" --fb 2>$_node_file; echo \$? > $_ec_file" /dev/null
+                
+                CANCEL_STATUS=$(cat "$_ec_file")
+                USER_NODE=$(cat "$_node_file" | tr -d '\r' | xargs)
+                rm -f "$_node_file" "$_ec_file"
+                
+                if [ "$CANCEL_STATUS" -ne 0 ]; then
+                    echo "User canceled remote node input. Looping back to menu."
+                    continue
+                fi
+                
+                clear
+                
+                # Bulletproof sanitization using explicit character ranges
+                CLEAN_NODE=$(echo "$USER_NODE" | tr -cd 'a-zA-Z0-9.:-')
+                
+                if [ -n "$CLEAN_NODE" ]; then
+                    if [[ "$CLEAN_NODE" =~ :[0-9]+$ ]]; then
+                        echo "$CLEAN_NODE" | sudo tee "$REMOTE_NODE_CFG" > /dev/null
+                        echo "$CLEAN_NODE" | sudo tee "$NODE_CACHE_FILE" > /dev/null
+                        break
+                    else
+                        whiptail --fb --msgbox "Missing port mapping. You must specify the port explicitly (e.g., target.com:18081)." 0 0
+                    fi
+                else
+                    whiptail --fb --msgbox "Node address cannot be blank. Please try again." 0 0
+                    continue
+                fi
+            fi
+        done
+
+    else
+        sudo bash /usr/local/bin/os/safe_shutdown
+        exit 0
+    fi
+
+# SCENARIO B: SUFFICIENT SPACE AVAILABLE (PROMPT FOR SETUP TYPE)
+else
+    
+    MSG_NODE="System storage is verified. Would you like to host your own node locally (Self-Sync) or connect to an remote node? Using a remote node can be a privacy risk. See Node_Risks.pdf for risk details. Self-Sync provides absolute privacy but can take up to 1-3 days to sync."
+    
+    NODE_SELECTED=false
+    while true; do
+        # Flip the buttons: "Remote Node" is now the default (Yes-button)
+        if run_whiptail whiptail --title " Node Synchronization Engine " \
+            --yesno "$MSG_NODE" 15 50 --fb \
+            --yes-button "Remote Node" --no-button "Self-Sync"; then
+
+            # If they press Enter (Default), it hits 'Yes' (Remote Node)
+            RUN_SELF_SETUP=false
+            
+            while true; do
+                # Check if REMOTE_NODE_CFG exists to set default highlight to Custom (--defaultno)
+                if [ -f "$REMOTE_NODE_CFG" ]; then
+                    AUTO_DEFAULT_FLAG="--defaultno"
+                else
+                    AUTO_DEFAULT_FLAG=""
+                fi
+
+                if run_whiptail whiptail --title " Remote Node Selection " \
+                    --yesno "Would you like to enter a custom remote node address or select a node automatically?" 11 50 --fb \
+                    $AUTO_DEFAULT_FLAG \
+                    --yes-button "Automatic" --no-button "Custom"; then
+                    
+                    # Automatic selected (Yes)
+                    if run_whiptail whiptail --title " Node Type Selection " \
+                        --yesno "Please select node type. Clearnet is the fastest but will reveal your IP Address. TOR is the recommended option if privacy is a concern. Automatic selections are determined simply by node health and are not vetted by us." 14 50 --fb \
+                        --defaultno \
+                        --yes-button "Clearnet" --no-button "TOR"; then
+                        
+                        # Clearnet selected (Yes)
+                        CLEAN_NODE=$(total=$(curl -s "https://monero.fail/api/v1/nodes/" | jq -r '.pages // 0'); for page in $(seq 1 "$total"); do curl -s "https://monero.fail/api/v1/nodes/?page=$page"; done | jq -s -r '
+  [.[].nodes[]
+    | select(
+        .is_tor == false and (.is_i2p != true) and .available == true
+        and ((.url | startswith("http://")) or (.url | startswith("https://")))
+        and (.url | endswith(":18081"))
+        and (.url | contains("onion") | not)
+        and (.url | contains("i2p") | not)
+        and (.url | contains("[") | not)
+        and .fail_reason == null
+      )
+  ]
+  | sort_by([(.datetime_failed // .datetime_entered), -(.last_height // 0)])
+  | .[0].url // empty
+')
+                    else
+                        # TOR selected (No)
+                        CLEAN_NODE=$(total=$(curl -s "https://monero.fail/api/v1/nodes/" | jq -r '.pages // 0'); for page in $(seq 1 "$total"); do curl -s "https://monero.fail/api/v1/nodes/?page=$page"; done | jq -s -r '
+  [.[].nodes[]]
+  | [.[] | select(.is_tor == true and .available == true and (.url | endswith(":18081")))]
+  | sort_by([(.datetime_failed // .datetime_entered), -(.last_height // 0)])
+  | .[0].url // empty
+')
+     
+                    fi
+                    
+                    # Clean up the fetched node to strip any accidental quotes or whitespace
+                    CLEAN_NODE=$(echo "$CLEAN_NODE" | tr -d '"' | xargs)
+
+                    if [ -n "$CLEAN_NODE" ] && [ "$CLEAN_NODE" != "null" ]; then
+                        echo "$CLEAN_NODE" | sudo tee "$NODE_CACHE_FILE" > /dev/null
+                        NODE_SELECTED=true
+                        break
+                    else
+                        whiptail --fb --msgbox "Failed to automatically fetch a node address. Please try again or use custom." 0 0
+                        continue
+                    fi
+
+                else
+                    # Custom selected (No) -> Run inputbox inside script to handle nested script stdin
+                    _node_file=$(mktemp)
+                    _ec_file=$(mktemp)
+                    
+                    script -q -c "whiptail --title \" Remote Node Configuration \" --inputbox \
+                        \"Enter remote node address (e.g., 123.45.67.89:18081 or xyz.com:18081 or xyz.onion:18081):\" 12 50 \
+                        \"$DEFAULT_NODE\" --fb 2>$_node_file; echo \$? > $_ec_file" /dev/null
+                    
+                    CANCEL_STATUS=$(cat "$_ec_file")
+                    USER_NODE=$(cat "$_node_file" | tr -d '\r' | xargs)
+                    rm -f "$_node_file" "$_ec_file"
+                    
+                    if [ "$CANCEL_STATUS" -ne 0 ]; then
+                        echo "User canceled remote node input. Looping back to menu."
+                        continue
+                    fi
+                    
+                    clear
+                    
+                    # Bulletproof sanitization using explicit character ranges
+                    CLEAN_NODE=$(echo "$USER_NODE" | tr -cd 'a-zA-Z0-9.:-')
+                    
+                    if [ -n "$CLEAN_NODE" ]; then
+                        if [[ "$CLEAN_NODE" =~ :[0-9]+$ ]]; then
+                            echo "$CLEAN_NODE" | sudo tee "$REMOTE_NODE_CFG" > /dev/null
+                            echo "$CLEAN_NODE" | sudo tee "$NODE_CACHE_FILE" > /dev/null
+                            NODE_SELECTED=true
+                            break
+                        else
+                            whiptail --fb --msgbox "Missing port mapping. You must specify the port explicitly (e.g., target.com:18081)." 0 0
+                        fi
+                    else
+                        whiptail --fb --msgbox "Node address cannot be blank. Please try again." 0 0
+                        continue
+                    fi
+                fi
+            done
+
+            # Check if we successfully configured a remote node and can break out of the main loop
+            if [ "$NODE_SELECTED" = true ]; then
+                break
+            fi
+            
+        else
+            # if self sync selected
+            echo "127.0.0.1:18081" > "$NODE_CACHE_FILE"
+            sudo chown user:user "$NODE_CACHE_FILE"
+            
+            RUN_SELF_SETUP=true
+            break # Break out of the loop to proceed with self-sync setup
+        fi
+    done
+fi
+
+sleep 5
+
+clear
+
+# --- 3 & 4. PARTITIONING, FORMATTING, MOUNTING & SWAP ---
+if [ "$RUN_SELF_SETUP" = true ]; then
+    # Determine partition path
+    if [[ "$DISK_PATH" == *"nvme"* || "$DISK_PATH" == *"mmcblk"* ]]; then
+        TARGET_PART_PATH="${DISK_PATH}p4"
+    else
+        TARGET_PART_PATH="${DISK_PATH}4"
+    fi
+    
+    # 1. Check if partition 4 ALREADY exists
+    if [ -b "$TARGET_PART_PATH" ]; then
+        echo "Partition $TARGET_PART_PATH already exists. Skipping creation, proceeding to mount..."
+    else
+        echo "Partition does not exist. Creating new partition..."
+        sudo umount "${DISK_PATH}"* > /dev/null 2>&1
+        
+        sudo fdisk -w always -W always "$DISK_PATH" <<EOF > /dev/null 2>&1
+n
+p
+4
+
+
+w
+EOF
+        # Force kernel to register the new layout
+        sudo blockdev --rereadpt "$DISK_PATH" > /dev/null 2>&1
+        sudo partx -u "$DISK_PATH" > /dev/null 2>&1
+        sudo udevadm settle
+        sleep 5
+        
+        if [ -b "$TARGET_PART_PATH" ]; then
+            sudo mkfs.ext4 -F "$TARGET_PART_PATH" > /dev/null 2>&1
+        else
+            echo "Failed to create partition"
+            exit 1
+        fi
+    fi
+
+    # 2. Final Mount
+    sudo mkdir -p /mnt/p4
+    
+    # nsenter targets PID 1's mount namespace, ensuring it mounts globally on the host OS 
+    # instead of getting trapped inside PHP-FPM's isolated sandbox namespace.
+    if command -v nsenter &> /dev/null; then
+        sudo nsenter -t 1 -m -- mount -o noatime,nodiratime,lazytime,commit=60 "$TARGET_PART_PATH" /mnt/p4
+    else
+        sudo mount -o noatime,nodiratime,lazytime,commit=60 "$TARGET_PART_PATH" /mnt/p4
+    fi
+    
+    sudo mkdir -p /mnt/p4/monero
+    sudo chown user:user /mnt/p4/monero
+
+    sudo bash /usr/local/bin/os/start_self_monero
+fi
+
+sudo bash /usr/local/bin/os/start_monero_daemon || true
+
+# if system is already setup and we're switching from remote node to local node
+if ! systemctl is-active --quiet apache2 && [ "$RUN_SELF_SETUP" = "true" ]; then
+    sudo chvt 7
+fi

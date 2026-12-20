@@ -13,6 +13,7 @@ params = {
         "coingecko.com": "pivx",
         # "kraken.com": N/A  # not listed on Kraken
         # "kucoin.com": N/A  # not listed on KuCoin
+        # "hyperliquid.xyz": N/A  # no perp on Hyperliquid
         "mexc.com": "PIVXUSDT",
         "coinlore.com": "103",
         # "coinpaprika.com": "pivx-pivx",  # averages in off market XT and CoinEx rates, 11-16% high
@@ -31,7 +32,7 @@ params = {
         "script_address": 13,
         "key_prefix": 212,
         "bip44": 119,
-        "min_amount": 100000,
+        "min_amount": COIN,
         "max_amount": 10000000 * COIN,
     },
     "testnet": {
@@ -40,7 +41,7 @@ params = {
         "script_address": 19,
         "key_prefix": 239,
         "bip44": 1,
-        "min_amount": 100000,
+        "min_amount": COIN,
         "max_amount": 10000000 * COIN,
         "name": "testnet4",
     },

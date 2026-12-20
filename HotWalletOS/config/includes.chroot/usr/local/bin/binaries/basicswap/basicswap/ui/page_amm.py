@@ -661,7 +661,7 @@ def page_amm(self, _, post_string):
                     "adjust_rates_based_on_market": True,
                     "amount_variable": True,
                     "amount_step": 0.001,
-                    "address": "auto",
+                    "address": "static",
                     "offer_mode": "standing",
                     "min_coin_from_amt": 1.0,
                     "offer_valid_seconds": 3600,
@@ -857,6 +857,15 @@ def page_amm(self, _, post_string):
                         except ValueError:
                             pass
 
+                    if "rate_max_age_seconds" in form_data:
+                        try:
+                            current_config["rate_max_age_seconds"] = int(
+                                form_data.get("rate_max_age_seconds", ["120"])[0]
+                                or "120"
+                            )
+                        except ValueError:
+                            pass
+
                     if swap_client.debug_ui:
                         if "min_seconds_between_bids" in form_data:
                             try:
@@ -964,8 +973,8 @@ def page_amm(self, _, post_string):
                             form_data.get("offer_ratetweakpercent", ["0"])[0] or "0"
                         ),
                         "amount_variable": "offer_amount_variable" in form_data,
-                        "address": form_data.get("offer_address", ["auto"])[0]
-                        or "auto",
+                        "address": form_data.get("offer_address", ["static"])[0]
+                        or "static",
                     }
 
                     if form_data.get("offer_min_coin_from_amt", [""])[0]:
@@ -1136,6 +1145,7 @@ def page_amm(self, _, post_string):
                     "min_seconds_between_offers": 15,  # Minimum delay between creating offers
                     "max_seconds_between_offers": 60,  # Maximum delay between creating offers
                     "main_loop_delay": 60,  # Seconds between main loop iterations (10-1000)
+                    "rate_max_age_seconds": 120,  # Oldest oracle price in seconds the AMM uses (60-3600)
                     # Optional settings
                     "auth": "",  # BasicSwap API auth string, e.g., "admin:password" (if auth is enabled)
                     # "wallet_port_override": 12345,  # Override wallet API port (for testing only) - uncomment and set if needed
@@ -1154,7 +1164,7 @@ def page_amm(self, _, post_string):
                             "adjust_rates_based_on_market": False,  # Whether to adjust rates based on existing market offers
                             "amount_variable": True,  # Whether bidder can set a different amount
                             "amount_step": 0.001,  # Offer size increment (privacy/offer management feature)
-                            "address": "auto",  # Address offer is sent from (auto = generate new address per offer)
+                            "address": "static",  # Address offer is sent from (static = one address saved on first post, auto = new address per offer)
                             "offer_mode": "standing",  # "one_time", "fixed_total", "standing" or "legacy"
                             "min_coin_from_amt": 1.0,  # Standing offers: won't generate offers if wallet balance would drop below this
                             "offer_valid_seconds": 3600,  # How long generated offers will be valid for
@@ -1242,6 +1252,12 @@ def page_amm(self, _, post_string):
             err_messages.append(f"Failed to read state file: {str(e)}")
 
     coins = listAvailableCoinsWithBalances(swap_client)
+    coin_min_amounts = {}
+    for c in coins:
+        ci = swap_client.ci(c[0])
+        coin_min_amounts[c[1]] = (
+            ci.format_amount(ci.min_amount()).rstrip("0").rstrip(".")
+        )
 
     template = server.env.get_template("amm.html")
     return self.render_template(
@@ -1270,6 +1286,7 @@ def page_amm(self, _, post_string):
             "amm_autostart": swap_client.settings.get("amm_autostart", False),
             "debug_ui_mode": swap_client.debug_ui,
             "coins": coins,
+            "coin_min_amounts": coin_min_amounts,
         },
     )
 

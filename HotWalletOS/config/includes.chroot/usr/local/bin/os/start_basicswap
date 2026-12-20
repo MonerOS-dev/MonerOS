@@ -129,6 +129,48 @@ fi
 
 
 
+sync_tor_control_auth() {
+    local cfg_json="$1"
+    local torrc="/etc/tor/torrc"
+
+    [ -f "$cfg_json" ] || return 1
+
+    local ctrl_port ctrl_pass
+    ctrl_port=$(sudo python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("tor_control_port", 9051))' "$cfg_json") || return 1
+    ctrl_pass=$(sudo python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("tor_control_password", ""))' "$cfg_json") || return 1
+
+    local tor_lines
+    tor_lines="ControlPort 127.0.0.1:${ctrl_port}"
+
+    if [ -n "$ctrl_pass" ]; then
+        local pass_hash
+        pass_hash=$(tor --hash-password "$ctrl_pass" 2>/dev/null | grep -E '^16:[0-9A-Fa-f]+' | tail -n1)
+        [ -z "$pass_hash" ] && return 1
+        tor_lines="${tor_lines}"$'\n'"HashedControlPassword ${pass_hash}"$'\n'"CookieAuthentication 0"
+    fi
+
+    sudo python3 -c 'import re, sys; p, b = sys.argv[1], sys.argv[2]; c = open(p).read(); c = re.sub(r"(?m)^[ \t]*(ControlPort|HashedControlPassword|CookieAuthentication)[ \t]+.*\n?", "", c); open(p, "w").write(c + ("" if c.endswith("\n") else "\n") + b + "\n")' "$torrc" "$tor_lines" || return 1
+
+    sudo tor --defaults-torrc /usr/share/tor/tor-service-defaults-torrc -f "$torrc" --RunAsDaemon 0 --verify-config >/dev/null 2>&1 || return 1
+    sudo systemctl restart tor@default || return 1
+
+    sudo python3 -c '
+import json, socket, sys
+d = json.load(open(sys.argv[1]))
+port = int(d.get("tor_control_port", 9051))
+pw = d.get("tor_control_password", "")
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(f"AUTHENTICATE \"{pw}\"\r\nQUIT\r\n".encode())
+resp = s.recv(4096).decode(errors="replace")
+s.close()
+sys.exit(0 if "250 OK" in resp else 1)
+' "$cfg_json"
+}
+
+
+
+
+
 # ---------------------------------------------------------------------
 # ENCRYPTED CONTAINER SETUP (coinswaps.bin -> /mnt/coinswaps)
 # ---------------------------------------------------------------------
@@ -148,6 +190,15 @@ fi
 
 STORED_PASS_HASH=$(tr -d '[:space:]' < "$CONFIG_FILE")
 
+BS_KEYS_DATADIR="/mnt/sallyport/basicswap_keys"
+sudo mkdir -p "$BS_KEYS_DATADIR"
+
+PART_KEY_FILE="$BS_KEYS_DATADIR/particl_seed.txt"
+XMR_HEIGHT_FILE="$BS_KEYS_DATADIR/monero_restore_height.txt"
+
+RESTORE_PART_SEED=""
+RESTORE_XMR_HEIGHT=""
+
 while true; do
     PASS1=$(whiptail --title " Atomic Swaps Vault " --fb --nocancel --passwordbox "\nEnter Master Password: " 10 50 3>&1 1>&2 2>&3)
     INPUT_PASS_HASH=$(printf '%s' "$PASS1" | sha256sum | awk '{print $1}')
@@ -166,6 +217,9 @@ while true; do
         echo
         echo "Initializing Atomic Swaps Container..."
         echo
+        
+        [ -s "$PART_KEY_FILE" ] && RESTORE_PART_SEED=$(tr -d '\r' < "$PART_KEY_FILE" | xargs)
+        [ -s "$XMR_HEIGHT_FILE" ] && RESTORE_XMR_HEIGHT=$(tr -d '[:space:]' < "$XMR_HEIGHT_FILE")
 
         sudo dd if=/dev/zero of="$SWAP_CONTAINER" bs=1M count=20000 >/dev/null 2>&1 &
         DD_PID=$!
@@ -208,6 +262,7 @@ while true; do
             whiptail --title " Error " --fb --msgbox "\nFailed to initialize encrypted container." 12 50
             exit 1
         fi
+        
     else
         sudo mkdir -p "$SWAP_DATADIR"
 
@@ -307,83 +362,243 @@ stty sane
 # ---------------------------------------------------------------------
 # 1. BASICSWAP PREPARATION WITH REAL-TIME FEEDBACK & RETRY
 # ---------------------------------------------------------------------
-if [ -d "$SWAP_DATADIR/bitcoin/blocks" ]; then
-    echo "Skipping preparation..."
-    clear
-else
-    MAX_PREP_RETRIES=5
-    PREP_RETRY_COUNT=0
-    PREP_SUCCESS=0
+BASICSWAP_JSON="$SWAP_DATADIR/basicswap.json"
+ETH_RPC_URL="https://ethereum-rpc.publicnode.com"
+NEW_BASICSWAP_JSON=0
+CREATED_NEW_JSON=0
 
-    while [ $PREP_RETRY_COUNT -lt $MAX_PREP_RETRIES ]; do
-        PREP_RETRY_COUNT=$((PREP_RETRY_COUNT + 1))
-        echo -e "[*] Starting BasicSwap preparation (Attempt ${PREP_RETRY_COUNT} of ${MAX_PREP_RETRIES})..."
+has_eth_configured() {
+    [ -f "$BASICSWAP_JSON" ] && python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    sys.exit(0 if "ethereum" in d.get("chainclients", {}) else 1)
+except Exception:
+    sys.exit(1)
+' "$BASICSWAP_JSON"
+}
 
-        LOG_FILE="/tmp/basicswap_prep.log"
-        sudo rm -f "$LOG_FILE"
-        touch "$LOG_FILE"
+USDC_ARC_COIN="arc"
+USDC_ARC_RPC_URL="https://rpc.mainnet.arc.io"
 
-        # 1. Fetch current Monero block height reliably using Python
-        CURRENT_XMR_HEIGHT=$(curl -s http://127.0.0.1:18081/json_rpc -d '{"jsonrpc":"2.0","id":"0","method":"get_info"}' -H 'Content-Type: application/json' | python3 -c "import sys, json; print(json.load(sys.stdin)['result']['height'])" 2>/dev/null)
+has_usdc_arc_configured() {
+    [ -f "$BASICSWAP_JSON" ] && python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    clients = d.get("chainclients", {})
+    sys.exit(0 if any(k.lower() in ("arc", "usdc_arc") for k in clients) else 1)
+except Exception:
+    sys.exit(1)
+' "$BASICSWAP_JSON"
+}
 
-        # Enforce strict validation
-        if ! [[ "$CURRENT_XMR_HEIGHT" =~ ^[0-9]+$ ]] || [ "$CURRENT_XMR_HEIGHT" -le 0 ]; then
-            echo -e "\n[!] Error: Failed to fetch valid Monero block height from RPC. Retrying..."
-            sleep 3
-            continue
+save_part_key() {
+    local raw_out="$1"
+    local part_seed
+    part_seed=$(printf '%s\n' "$raw_out" | awk '/IMPORTANT - Save your particl wallet recovery phrase:/{getline; print}' | tail -n1)
+    if [ -n "$part_seed" ]; then
+        printf '%s\n' "$part_seed" | sudo tee "$PART_KEY_FILE" >/dev/null
+        sudo chmod 600 "$PART_KEY_FILE"
+        sudo chown user:user "$PART_KEY_FILE"
+        echo "Saved Particl recovery phrase to $PART_KEY_FILE"
+    fi
+}
+
+save_xmr_height() {
+    local tip_height="$1"
+    if [ ! -s "$XMR_HEIGHT_FILE" ] && [[ "$tip_height" =~ ^[0-9]+$ ]] && [ "$tip_height" -gt 0 ]; then
+        local restore_height=$(( tip_height > 720 ? tip_height - 720 : 1 ))
+        sudo mkdir -p "$BS_KEYS_DATADIR"
+        printf '%s\n' "$restore_height" | sudo tee "$XMR_HEIGHT_FILE" >/dev/null
+        sudo chmod 600 "$XMR_HEIGHT_FILE"
+        sudo chown user:user "$XMR_HEIGHT_FILE"
+        echo "Saved Monero restore height ($restore_height) to $XMR_HEIGHT_FILE"
+    fi
+}
+
+
+MAX_PREP_RETRIES=5
+PREP_RETRY_COUNT=0
+PREP_SUCCESS=0
+
+while [ "$PREP_RETRY_COUNT" -lt "$MAX_PREP_RETRIES" ]; do
+    PREP_RETRY_COUNT=$((PREP_RETRY_COUNT + 1))
+    echo -e "[*] Starting BasicSwap preparation (Attempt ${PREP_RETRY_COUNT} of ${MAX_PREP_RETRIES})..."
+
+    LOG_FILE="/tmp/basicswap_prep.log"
+    : > "$LOG_FILE"
+
+    sudo pkill -9 -f particld 2>/dev/null || true
+    sudo chown -R user:user "$SWAP_DATADIR"
+
+    STEP_OK=1
+
+    # 1. Initial prepare only if basicswap.json does not exist yet
+    if [ ! -f "$BASICSWAP_JSON" ]; then
+        CREATED_NEW_JSON=1
+        
+        CURRENT_XMR_HEIGHT=$(curl -s http://127.0.0.1:18081/json_rpc \
+            -d '{"jsonrpc":"2.0","id":"0","method":"get_info"}' \
+            -H 'Content-Type: application/json' | \
+            python3 -c "import sys, json; print(json.load(sys.stdin)['result']['height'])" 2>/dev/null)
+
+        if ! [[ "$RESTORE_XMR_HEIGHT" =~ ^[0-9]+$ ]] || [ "$RESTORE_XMR_HEIGHT" -le 0 ]; then
+            if [[ "$CURRENT_XMR_HEIGHT" =~ ^[0-9]+$ ]] && [ "$CURRENT_XMR_HEIGHT" -gt 0 ]; then
+                RESTORE_XMR_HEIGHT=$(( CURRENT_XMR_HEIGHT > 720 ? CURRENT_XMR_HEIGHT - 720 : 1 ))
+                save_xmr_height "$CURRENT_XMR_HEIGHT"
+            else
+                RESTORE_XMR_HEIGHT=1
+            fi
         fi
 
-        # 2. Run preparation (running it synchronously or waiting for it ensures we catch errors)
-        XMR_RPC_HOST="127.0.0.1" \
-        XMR_RPC_PORT="18081" \
-            
-        # 1. Run standard prepare to bootstrap the config and binaries
-        /usr/local/bin/basicswap/venv/bin/basicswap-prepare \
-            --datadir="$SWAP_DATADIR" \
-            --withcoins=bitcoin,monero \
-            --btc-mode=electrum \
-            --xmrrestoreheight="$CURRENT_XMR_HEIGHT"
+        PREP_CMD=(
+            /usr/local/bin/basicswap/venv/bin/basicswap-prepare
+            --datadir="$SWAP_DATADIR"
+            --withcoin=bitcoin
+            --withcoin=monero
+            --btc-mode=electrum
+            --xmrrestoreheight="$RESTORE_XMR_HEIGHT"
+        )
+
+        if [ -n "$RESTORE_PART_SEED" ]; then
+            PREP_CMD+=("--particl_mnemonic=$RESTORE_PART_SEED")
+        fi
+
+        PREP_OUT=$(sudo XMR_RPC_HOST="127.0.0.1" XMR_RPC_PORT="18081" "${PREP_CMD[@]}" 2>&1)
+        PREP_RC=$?
         
-        # 2. Run prepare again with --enabletor to natively inject Tor settings into the generated json
-        /usr/local/bin/basicswap/venv/bin/basicswap-prepare \
+        
+        printf '%s\n' "$PREP_OUT" | tee -a "$LOG_FILE"
+        sudo mkdir -p "$BS_KEYS_DATADIR"
+        if [ "$PREP_RC" -eq 0 ]; then
+            [ ! -s "$PART_KEY_FILE" ] && save_part_key "$PREP_OUT"
+        else
+            STEP_OK=0
+        fi
+    fi
+
+    # 2. Add ethereum if not already present in basicswap.json
+    if [ "$STEP_OK" -eq 1 ] && ! has_eth_configured; then
+        ETH_ADD_OUT=$(sudo ETH_RPC_URL="$ETH_RPC_URL" \
+            /usr/local/bin/basicswap/venv/bin/basicswap-prepare \
+                --datadir="$SWAP_DATADIR" \
+                --addcoin=ethereum 2>&1)
+        ETH_RC=$?
+        printf '%s\n' "$ETH_ADD_OUT" | tee -a "$LOG_FILE"
+
+        if [ "$ETH_RC" -ne 0 ]; then
+            STEP_OK=0
+        fi
+    fi
+    
+    # 2b. Add USDC (Arc) if not already present in basicswap.json
+    if [ "$STEP_OK" -eq 1 ] && ! has_usdc_arc_configured; then
+        USDC_ARC_ADD_OUT=$(sudo /usr/local/bin/basicswap/venv/bin/basicswap-prepare \
             --datadir="$SWAP_DATADIR" \
-            --enabletor
-            
-        # Automatically patch monero settings in basicswap.json right after preparation
-        sudo python3 -c '
-import json
-path = "/mnt/coinswaps/basicswap.json"
+            --addcoin="$USDC_ARC_COIN" 2>&1)
+        USDC_ARC_RC=$?
+        printf '%s\n' "$USDC_ARC_ADD_OUT" | tee -a "$LOG_FILE"
+
+        if [ "$USDC_ARC_RC" -ne 0 ]; then
+            STEP_OK=0
+        fi
+    fi
+
+    # 3. Apply Tor & update-check settings and patch monero config
+    if [ "$STEP_OK" -eq 1 ]; then
+        TOR_OUT=$(sudo /usr/local/bin/basicswap/venv/bin/basicswap-prepare \
+            --datadir="$SWAP_DATADIR" \
+            --enabletor 2>&1)
+        TOR_RC=$?
+        printf '%s\n' "$TOR_OUT" | tee -a "$LOG_FILE"
+
+        if [ "$TOR_RC" -eq 0 ] && sudo python3 -c '
+import json, sys
+path = sys.argv[1]
 with open(path, "r") as f:
     data = json.load(f)
-if "monero" in data["chainclients"]:
+    
+data["check_updates"] = False
+
+if "monero" in data.get("chainclients", {}):
     data["chainclients"]["monero"]["manage_daemon"] = False
     data["chainclients"]["monero"]["manage_wallet_daemon"] = True
     data["chainclients"]["monero"]["rpcport"] = 18081
 with open(path, "w") as f:
     json.dump(data, f, indent=4)
-'
-        
-        if [ $? -eq 0 ]; then
+' "$BASICSWAP_JSON" && sudo chown -R user:user "$SWAP_DATADIR"; then
             PREP_SUCCESS=1
+            NEW_BASICSWAP_JSON="$CREATED_NEW_JSON"
             echo "[+] BasicSwap preparation completed successfully."
             break
-        else
-            echo "[!] Preparation failed on attempt $PREP_RETRY_COUNT. Check $LOG_FILE. Retrying..."
-            sleep 5
         fi
-    done
-
-    if [ $PREP_SUCCESS -ne 1 ]; then
-        echo "Error: basicswap-prepare failed after ${MAX_PREP_RETRIES} attempts. Inspect /tmp/basicswap_prep.log for details."
-        exit 1
     fi
+
+    echo "[!] Preparation failed on attempt $PREP_RETRY_COUNT. Check $LOG_FILE. Retrying..."
+    sleep 5
+done
+
+if [ "$PREP_SUCCESS" -ne 1 ]; then
+    echo "Error: basicswap-prepare failed after ${MAX_PREP_RETRIES} attempts. Inspect /tmp/basicswap_prep.log for details."
+    exit 1
 fi
 
 
 # Start BasicSwap Daemon in background cleanly
 sudo rm -f "/mnt/coinswaps/particl/debug.log"
+sync_tor_control_auth "$SWAP_DATADIR/basicswap.json" || exit 1
 nohup /usr/local/bin/basicswap/venv/bin/basicswap-run --datadir="$SWAP_DATADIR" > "$SWAP_DATADIR/basicswap.log" 2>&1 &
 #echo "BasicSwap started in background. Logs: $SWAP_DATADIR/basicswap.log"
+
+
+# Show keys
+if [ "${NEW_BASICSWAP_JSON:-0}" -eq 1 ]; then
+    ACTIVE_XMR_HEIGHT=""
+    if [ -s "$XMR_HEIGHT_FILE" ]; then
+        ACTIVE_XMR_HEIGHT=$(tr -d '[:space:]' < "$XMR_HEIGHT_FILE")
+    elif [[ "${RESTORE_XMR_HEIGHT:-}" =~ ^[0-9]+$ ]] && [ "$RESTORE_XMR_HEIGHT" -gt 0 ]; then
+        ACTIVE_XMR_HEIGHT="$RESTORE_XMR_HEIGHT"
+    else
+        ACTIVE_XMR_HEIGHT="not set"
+    fi
+
+    SEED_RAW=""
+    if [ -s "$PART_KEY_FILE" ]; then
+        SEED_RAW=$(tr -d '\r' < "$PART_KEY_FILE" | xargs)
+    elif [ -n "${RESTORE_PART_SEED:-}" ]; then
+        SEED_RAW="$RESTORE_PART_SEED"
+    fi
+
+    # ---------------------------------------------------------
+    #  FORMATTING: COMPACT 3-COLUMN GRID (24 WORDS ONLY)
+    # ---------------------------------------------------------
+    FORMATTED_SEED="BasicSwap Monero Height: $ACTIVE_XMR_HEIGHT\n\n"
+
+    # Build the 3-column grid, stopping exactly after word 24
+    i=1
+    for word in $SEED_RAW; do
+        if [ "$i" -gt 24 ]; then
+            break
+        fi
+
+        FORMATTED_SEED+="$(printf "%-15s" "$i.$word")"
+        if (( i % 3 == 0 )); then
+            FORMATTED_SEED+="\n"
+        fi
+        ((i++))
+    done
+    
+    whiptail --title " WALLET RECOVERY " \
+             --msgbox "\nIt is highly recommended that you write down the information displayed on the next screen. This will allow you to restore your wallet on any other machine in case of data loss.\n\nSTORE IT IN A SAFE PLACE!\n" \
+             0 0
+
+
+    # Display the final seed window
+    run_whiptail whiptail --title " BASICSWAP RECOVERY SEED " --msgbox "$(echo -e "$FORMATTED_SEED")" 16 50
+fi
+
+
 
 clear
 echo
@@ -429,7 +644,7 @@ tail -n0 -F "/mnt/coinswaps/particl/debug.log" | while IFS= read -r LINE; do
         printf "\r[#################################] 100%%\n"
         echo
         echo "[+] BasicSwap sync complete!"
-        
+
         # let next boot know we enabled basicswap
         sudo mkdir -p /mnt/sallyport/config
         if [ ! -f /mnt/sallyport/config/basicswap.en ]; then

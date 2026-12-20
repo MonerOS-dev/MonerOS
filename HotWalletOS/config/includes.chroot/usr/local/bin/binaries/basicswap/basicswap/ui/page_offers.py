@@ -41,6 +41,7 @@ from basicswap.basicswap_util import (
 from basicswap.chainparams import (
     Coins,
 )
+from basicswap.protocols import evm_xmr_swap_1
 from basicswap.offer_tracking import (
     OfferTrackingModes,
     offerTrackingModeFromString,
@@ -71,6 +72,8 @@ def swap_type_from_string(str_swap_type: str) -> SwapTypes:
         return SwapTypes.SELLER_FIRST
     elif str_swap_type == "xmr_swap" or str_swap_type == "adaptor_sig":
         return SwapTypes.XMR_SWAP
+    elif str_swap_type == "evm_xmr_swap":
+        return SwapTypes.EVM_XMR_SWAP
     else:
         raise ValueError("Unknown swap type")
 
@@ -95,8 +98,9 @@ def parseOfferFormData(swap_client, form_data, page_data, options={}):
         page_data["coin_from"] = getCoinType(get_data_entry(form_data, "coin_from"))
         coin_from = Coins(page_data["coin_from"])
         ci_from = swap_client.ci(coin_from)
-        if coin_from not in swap_client.xmr_based_coins:
-            page_data["fee_from_conf"] = ci_from._conf_target  # Set default value
+        page_data["fee_from_conf"], page_data["fee_from_extra"] = (
+            swap_client.getOfferFeeDefaults(coin_from)
+        )
         parsed_data["coin_from"] = coin_from
     except Exception:
         errors.append("Unknown Coin From")
@@ -105,8 +109,9 @@ def parseOfferFormData(swap_client, form_data, page_data, options={}):
         page_data["coin_to"] = getCoinType(get_data_entry(form_data, "coin_to"))
         coin_to = Coins(page_data["coin_to"])
         ci_to = swap_client.ci(coin_to)
-        if coin_to not in swap_client.xmr_based_coins:
-            page_data["fee_to_conf"] = ci_to._conf_target  # Set default value
+        page_data["fee_to_conf"], page_data["fee_to_extra"] = (
+            swap_client.getOfferFeeDefaults(coin_to)
+        )
         parsed_data["coin_to"] = coin_to
     except Exception:
         errors.append("Unknown Coin To")
@@ -123,7 +128,7 @@ def parseOfferFormData(swap_client, form_data, page_data, options={}):
     try:
         if have_data_entry(form_data, "amt_bid_min") is False:
             if options.get("add_min_bid_amt", False) is True:
-                parsed_data["amt_bid_min"] = ci_from.chainparams_network()["min_amount"]
+                parsed_data["amt_bid_min"] = ci_from.min_amount()
             else:
                 raise ValueError("missing")
         else:
@@ -218,7 +223,16 @@ def parseOfferFormData(swap_client, form_data, page_data, options={}):
 
     if have_data_entry(form_data, "subfee"):
         parsed_data["subfee"] = True
-    if have_data_entry(form_data, "swap_type"):
+    if (
+        parsed_data.get("coin_from") in swap_client.evm_contract_coins
+        or parsed_data.get("coin_to") in swap_client.evm_contract_coins
+    ):
+        # EVM contract-escrow coins are only swappable via EVM_XMR_SWAP; force it
+        # regardless of any requested type (they have no other valid swap type).
+        page_data["swap_type"] = strSwapType(SwapTypes.EVM_XMR_SWAP)
+        parsed_data["swap_type"] = page_data["swap_type"]
+        swap_type = SwapTypes.EVM_XMR_SWAP
+    elif have_data_entry(form_data, "swap_type"):
         page_data["swap_type"] = get_data_entry(form_data, "swap_type")
         parsed_data["swap_type"] = page_data["swap_type"]
         swap_type = swap_type_from_string(parsed_data["swap_type"])
@@ -232,7 +246,7 @@ def parseOfferFormData(swap_client, form_data, page_data, options={}):
         parsed_data["swap_type"] = strSwapType(SwapTypes.XMR_SWAP)
         swap_type = SwapTypes.XMR_SWAP
 
-    if swap_type == SwapTypes.XMR_SWAP:
+    if swap_type in (SwapTypes.XMR_SWAP, SwapTypes.EVM_XMR_SWAP):
         page_data["swap_style"] = "xmr"
     else:
         page_data["swap_style"] = "atomic"
@@ -257,8 +271,6 @@ def parseOfferFormData(swap_client, form_data, page_data, options={}):
     if have_data_entry(form_data, "fee_from_extra"):
         page_data["fee_from_extra"] = int(get_data_entry(form_data, "fee_from_extra"))
         parsed_data["fee_from_extra"] = page_data["fee_from_extra"]
-    else:
-        page_data["fee_from_extra"] = 0
 
     if have_data_entry(form_data, "fee_to_conf"):
         page_data["fee_to_conf"] = int(get_data_entry(form_data, "fee_to_conf"))
@@ -267,8 +279,6 @@ def parseOfferFormData(swap_client, form_data, page_data, options={}):
     if have_data_entry(form_data, "fee_to_extra"):
         page_data["fee_to_extra"] = int(get_data_entry(form_data, "fee_to_extra"))
         parsed_data["fee_to_extra"] = page_data["fee_to_extra"]
-    else:
-        page_data["fee_to_extra"] = 0
 
     if have_data_entry(form_data, "check_offer"):
         page_data["check_offer"] = True
@@ -302,8 +312,6 @@ def parseOfferFormData(swap_client, form_data, page_data, options={}):
 
     try:
         if len(errors) == 0 and page_data["swap_style"] == "xmr":
-            reverse_bid: bool = swap_client.is_reverse_ads_bid(coin_from, coin_to)
-
             if have_data_entry(form_data, "fee_rate_from"):
                 page_data["from_fee_override"] = get_data_entry(
                     form_data, "fee_rate_from"
@@ -311,52 +319,44 @@ def parseOfferFormData(swap_client, form_data, page_data, options={}):
                 parsed_data["from_fee_override"] = page_data["from_fee_override"]
             else:
                 from_fee_override, page_data["from_fee_src"] = (
-                    swap_client.getFeeRateForCoin(
-                        parsed_data["coin_from"], page_data["fee_from_conf"]
+                    swap_client.getOfferFeeRate(
+                        parsed_data["coin_from"],
+                        page_data["fee_from_conf"],
+                        page_data["fee_from_extra"],
                     )
                 )
-                if page_data["fee_from_extra"] > 0:
-                    from_fee_override += from_fee_override * (
-                        float(page_data["fee_from_extra"]) / 100.0
-                    )
                 page_data["from_fee_override"] = ci_from.format_amount(
                     ci_from.make_int(from_fee_override, r=1)
                 )
                 parsed_data["from_fee_override"] = page_data["from_fee_override"]
 
                 from_fee_rate: int = ci_from.make_int(from_fee_override, r=1)
-                lock_spend_tx_fee: int = (
-                    ci_from.feeForVSize(
+                if parsed_data["coin_from"] in swap_client.evm_contract_coins:
+                    lock_spend_tx_fee: int = ci_from.estSwapFee()
+                elif swap_client.is_coin_from_b_lock(coin_from, coin_to):
+                    lock_spend_tx_fee = ci_from.feeForVSize(
                         from_fee_rate, ci_from.xmr_swap_b_lock_spend_tx_vsize()
                     )
-                    if reverse_bid
-                    else ci_from.estLockSpendFee(from_fee_rate)
-                )
+                else:
+                    lock_spend_tx_fee = ci_from.estLockSpendFee(from_fee_rate)
                 page_data["amt_from_lock_spend_tx_fee"] = ci_from.format_amount(
                     lock_spend_tx_fee
                 )
                 page_data["tla_from"] = ci_from.ticker()
 
-            if ci_to in swap_client.xmr_based_coins:
-                if have_data_entry(form_data, "fee_rate_to"):
-                    page_data["to_fee_override"] = get_data_entry(
-                        form_data, "fee_rate_to"
-                    )
-                    parsed_data["to_fee_override"] = page_data["to_fee_override"]
-                else:
-                    to_fee_override, page_data["to_fee_src"] = (
-                        swap_client.getFeeRateForCoin(
-                            parsed_data["coin_to"], page_data["fee_to_conf"]
-                        )
-                    )
-                    if page_data["fee_to_extra"] > 0:
-                        to_fee_override += to_fee_override * (
-                            float(page_data["fee_to_extra"]) / 100.0
-                        )
-                    page_data["to_fee_override"] = ci_to.format_amount(
-                        ci_to.make_int(to_fee_override, r=1)
-                    )
-                    parsed_data["to_fee_override"] = page_data["to_fee_override"]
+            if have_data_entry(form_data, "fee_rate_to"):
+                page_data["to_fee_override"] = get_data_entry(form_data, "fee_rate_to")
+                parsed_data["to_fee_override"] = page_data["to_fee_override"]
+            else:
+                to_fee_override, page_data["to_fee_src"] = swap_client.getOfferFeeRate(
+                    parsed_data["coin_to"],
+                    page_data["fee_to_conf"],
+                    page_data["fee_to_extra"],
+                )
+                page_data["to_fee_override"] = ci_to.format_amount(
+                    ci_to.make_int(to_fee_override, r=1)
+                )
+                parsed_data["to_fee_override"] = page_data["to_fee_override"]
     except Exception as e:
         # Error is expected if missing fields
         if swap_client.debug_logs:
@@ -377,8 +377,9 @@ def postNewOfferFromParsed(swap_client, parsed_data):
     ):
         swap_type = SwapTypes.XMR_SWAP
 
-    if swap_type == SwapTypes.XMR_SWAP:
-        # All coins capable of segwit should be capable of csv
+    if swap_type in (SwapTypes.XMR_SWAP, SwapTypes.EVM_XMR_SWAP):
+        # All coins capable of segwit should be capable of csv; EVM_XMR_SWAP
+        # timing is enforced by the contract, not a script lock.
         lock_type = TxLockTypes.SEQUENCE_LOCK_TIME
     else:
         if (
@@ -399,16 +400,14 @@ def postNewOfferFromParsed(swap_client, parsed_data):
 
     if "fee_from_conf" in parsed_data:
         extra_options["from_fee_conf_target"] = parsed_data["fee_from_conf"]
-    if "fee_from_conf" in parsed_data:
-        extra_options["from_fee_conf_target"] = parsed_data["fee_from_conf"]
-    if "from_fee_multiplier_percent" in parsed_data:
+    if "fee_from_extra" in parsed_data:
         extra_options["from_fee_multiplier_percent"] = parsed_data["fee_from_extra"]
     if "from_fee_override" in parsed_data:
         extra_options["from_fee_override"] = parsed_data["from_fee_override"]
 
     if "fee_to_conf" in parsed_data:
         extra_options["to_fee_conf_target"] = parsed_data["fee_to_conf"]
-    if "to_fee_multiplier_percent" in parsed_data:
+    if "fee_to_extra" in parsed_data:
         extra_options["to_fee_multiplier_percent"] = parsed_data["fee_to_extra"]
     if "to_fee_override" in parsed_data:
         extra_options["to_fee_override"] = parsed_data["to_fee_override"]
@@ -700,6 +699,7 @@ def page_newoffer(self, url_split, post_string, get_string=""):
         "validhrs": 1,
         "lockhrs": 24,
         "lockmins": 30,  # used in debug mode
+        "min_lockhrs": -(-swap_client.min_sequence_lock_seconds // 3600),
         "debug_ui": swap_client.debug_ui,
         "automation_strat_id": -1,
         "amt_bid_min": format_amount(1, 3),
@@ -1009,22 +1009,26 @@ def page_offer(self, url_split: list[str], post_string: str) -> bytes:
     ci_leader = ci_to if reverse_bid else ci_from
 
     if xmr_offer:
-        a_fee_rate_now, fee_source = ci_leader.get_fee_rate()
-        a_fee_rate_now = ci_leader.make_int(a_fee_rate_now)
-
         chain_a_fee_rate: int = (
             xmr_offer.b_fee_rate if reverse_bid else xmr_offer.a_fee_rate
         )
         data["xmr_type"] = True
         data["a_fee_rate"] = ci_leader.format_amount(chain_a_fee_rate)
-        data["a_fee_rate_verify"] = ci_leader.format_amount(a_fee_rate_now)
-        data["a_fee_rate_verify_src"] = fee_source
 
-        warning_threshold: float = 1.2
-        if chain_a_fee_rate * warning_threshold < a_fee_rate_now:
-            data["a_fee_warn"] = "low"
-        elif chain_a_fee_rate > a_fee_rate_now * warning_threshold:
-            data["a_fee_warn"] = "high"
+        try:
+            a_fee_rate_now, fee_source = ci_leader.get_fee_rate()
+            a_fee_rate_now = ci_leader.make_int(a_fee_rate_now)
+            data["a_fee_rate_verify"] = ci_leader.format_amount(a_fee_rate_now)
+            data["a_fee_rate_verify_src"] = fee_source
+
+            warning_threshold: float = 1.2
+            if chain_a_fee_rate * warning_threshold < a_fee_rate_now:
+                data["a_fee_warn"] = "low"
+            elif chain_a_fee_rate > a_fee_rate_now * warning_threshold:
+                data["a_fee_warn"] = "high"
+        except Exception as e:
+            data["a_fee_rate_verify"] = "Unknown"
+            data["a_fee_rate_verify_src"] = str(e)
 
         # Paid in coin_from, so sized by the offer's from rate, which is
         # a_fee_rate whichever chain coin_from is on, unless coin_from sets its
@@ -1121,6 +1125,10 @@ def page_offer(self, url_split: list[str], post_string: str) -> bytes:
             data["coin_to_balance"] = coin_to_wallet.get(
                 "max_lock_amount", data["coin_to_balance"]
             )
+        elif coin_to_variant in swap_client.evm_contract_coins:
+            data["coin_to_balance"] = ci_to.format_amount(
+                max(0, evm_xmr_swap_1.evmSpendable(swap_client, coin_to_variant))
+            )
 
         bid_can_subfee: bool = True
         if offer.swap_type != SwapTypes.XMR_SWAP:
@@ -1133,6 +1141,15 @@ def page_offer(self, url_split: list[str], post_string: str) -> bytes:
             bid_can_subfee = False
         data["bid_can_subfee"] = bid_can_subfee
 
+    addrs = None
+    if show_bid_form is not None:
+        addrs = swap_client.listSMSGAddresses("bid")
+        maker_bid_addr = swap_client.getBidAddressForMaker(offer.addr_from)
+        if maker_bid_addr is not None:
+            addrs = [a for a in addrs if a[0] != maker_bid_addr]
+            addrs.insert(0, (maker_bid_addr, "(used with this maker)"))
+            data.setdefault("nb_addr_from", maker_bid_addr)
+
     template = server.env.get_template("offer.html")
     return self.render_template(
         template,
@@ -1143,9 +1160,7 @@ def page_offer(self, url_split: list[str], post_string: str) -> bytes:
             "err_messages": err_messages,
             "data": data,
             "bids": formatted_bids,
-            "addrs": (
-                None if show_bid_form is None else swap_client.listSMSGAddresses("bid")
-            ),
+            "addrs": addrs,
             "summary": summary,
         },
     )

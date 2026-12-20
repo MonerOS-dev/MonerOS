@@ -25,8 +25,10 @@ exec("nohup sudo /usr/bin/bash $command > /dev/null 2>&1 &");
 
 // 1. Define configurations
 $coinConfigs = [
-    "Bitcoin" => ["dir" => "/var/www/backend/Bitcoin/", "key" => "bitcoin", "display" => "Bitcoin (BTC)"],
-    "Monero"  => ["dir" => "/var/www/backend/Monero/",  "key" => "monero",  "display" => "Monero (XMR)"],
+    "Bitcoin"  => ["dir" => "/var/www/backend/Bitcoin/",  "key" => "bitcoin",  "display" => "Bitcoin (BTC)"],
+    "Monero"   => ["dir" => "/var/www/backend/Monero/",   "key" => "monero",   "display" => "Monero (XMR)"],
+    "Ethereum" => ["dir" => "/var/www/backend/Ethereum/", "key" => "ethereum", "display" => "Ethereum (ETH)"],
+    "USDC"     => ["dir" => "/var/www/backend/USDC/",     "key" => "usdc",     "display" => "USDC (ARC)"],
 ];
 
 // 2. Fetch Prices from GitHub raw prices.json via Tor

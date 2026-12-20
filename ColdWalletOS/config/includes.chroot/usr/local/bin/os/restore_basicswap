@@ -1,0 +1,116 @@
+#!/bin/bash
+
+# ---------------------------------------------------------
+#  UI THEME (Stealth)
+# ---------------------------------------------------------
+export PATH=$PATH:/usr/sbin:/sbin
+export TERM=linux
+stty sane
+
+if [ "$TERM" = "linux" ]; then
+    echo -ne "\e]P459cbe8"; echo -ne "\e]P7ffffff"; clear
+fi
+
+export NEWT_COLORS='
+  root=black,black; window=blue,black; shadow=black,black
+  border=blue,black; title=blue,black; textbox=white,black
+  label=white,black; listbox=white,black; actlistbox=black,blue
+  button=white,black; actbutton=black,white; entry=white,black'
+
+# ---------------------------------------------------------
+#  CONFIG
+# ---------------------------------------------------------
+KEYS_DIR="/mnt/sallyport/basicswap_keys"
+HEIGHT_FILE="$KEYS_DIR/monero_restore_height.txt"
+SEED_FILE="$KEYS_DIR/particl_seed.txt"
+SWAP_CONTAINER="/mnt/p4/coinswaps.bin"
+SWAP_MAPPER="swap_unlocked"
+SWAP_DATADIR="/mnt/coinswaps"
+MAIN_MENU="/usr/local/bin/os/main_menu"
+
+# 1. COLLECT RESTORE HEIGHT
+while :; do
+    RESTORE_HEIGHT=$(whiptail --title "Set Restore Height" \
+        --fb --inputbox "\nEnter restore block height (numeric, e.g. 3200000):" 12 50 "" 3>&1 1>&2 2>&3)
+
+    # If the user hits Cancel (Exit status 1), return to main menu
+    if [ $? -ne 0 ]; then
+        "$MAIN_MENU"
+        exit 0
+    fi
+
+    RESTORE_HEIGHT=$(printf '%s' "$RESTORE_HEIGHT" | tr -d '[:space:]')
+    if [[ "$RESTORE_HEIGHT" =~ ^[0-9]+$ ]]; then
+        break
+    else
+        whiptail --title "Invalid Input" --fb --msgbox "\nPlease enter a valid non-negative number." 9 50
+    fi
+done
+
+# 2. COLLECT SEED WORDS (1-24)
+MNEMONIC_ARRAY=()
+for i in {1..24}; do
+    WORD=$(whiptail --title "Restore Seed (Word $i/24)" --fb --inputbox "\nEnter word $i:" 10 50 3>&1 1>&2 2>&3)
+
+    # If the user hits Cancel (Exit status 1), return to main menu
+    if [ $? -ne 0 ]; then
+        "$MAIN_MENU"
+        exit 0
+    fi
+
+    CLEAN_WORD=$(printf '%s' "$WORD" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    if [ -z "$CLEAN_WORD" ]; then
+        whiptail --title "Invalid Input" --fb --msgbox "\nWord $i cannot be empty." 9 45
+        ((i--))
+        continue
+    fi
+
+    MNEMONIC_ARRAY+=("$CLEAN_WORD")
+done
+
+MNEMONIC=$(IFS=' '; echo "${MNEMONIC_ARRAY[*]}")
+WORD_COUNT=${#MNEMONIC_ARRAY[@]}
+
+if [ "$WORD_COUNT" -ne 24 ]; then
+    whiptail --title "RESTORE FAILED" --fb --yesno \
+        "\nExpected 24 seed words, got ${WORD_COUNT}.\n\nWould you like to retry?" 10 50 \
+        --yes-button "Retry" --no-button "Cancel"
+    if [ $? -eq 0 ]; then
+        exec "$0"
+    else
+        "$MAIN_MENU"
+        exit 0
+    fi
+fi
+
+# 3. RESET OLD CONTAINER/KEYS & WRITE RESTORE HEIGHT & SEED
+sudo umount "$SWAP_DATADIR" 2>/dev/null || true
+sudo cryptsetup close "$SWAP_MAPPER" 2>/dev/null || true
+sudo rm -rf "$KEYS_DIR"
+sudo rm -f "$SWAP_CONTAINER"
+mkdir -p "$KEYS_DIR"
+
+{
+    printf '%s\n' "$RESTORE_HEIGHT" > "$HEIGHT_FILE"
+    printf '%s\n' "$MNEMONIC" > "$SEED_FILE"
+    chmod 600 "$HEIGHT_FILE" "$SEED_FILE" 2>/dev/null || true
+    chown user:user "$HEIGHT_FILE" "$SEED_FILE" 2>/dev/null || true
+    sync
+}
+
+if [ -s "$HEIGHT_FILE" ] && [ -s "$SEED_FILE" ]; then
+    whiptail --title "Restore Data Saved" --fb \
+        --msgbox "\nSaved restore height and 24-word seed.\n\nHeight: $RESTORE_HEIGHT\nSeed file: $SEED_FILE" 16 50
+else
+    whiptail --title "RESTORE FAILED" --fb --yesno \
+        "\nFailed to write restore files.\n\nWould you like to retry?" 10 50 \
+        --yes-button "Retry" --no-button "Cancel"
+    if [ $? -eq 0 ]; then
+        exec "$0"
+    else
+        "$MAIN_MENU"
+        exit 0
+    fi
+fi
+
+"$MAIN_MENU"

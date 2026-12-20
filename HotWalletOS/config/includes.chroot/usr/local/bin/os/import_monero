@@ -152,10 +152,10 @@ while [ "$CONNECTED" = false ]; do
         CURL_CMD="curl -m 45 -s -f"
         echo "Checking connection to REMOTE Clearnet Monero Node ($REMOTE_NODE)..."
     fi
-
+    
     ATTEMPT=$((ATTEMPT + 1))
     
-    if $CURL_CMD "http://$REMOTE_NODE/get_info" > /dev/null; then
+    if $CURL_CMD "http://$REMOTE_NODE/get_info" > /dev/null 2>&1 || $CURL_CMD "https://$REMOTE_NODE/get_info" > /dev/null 2>&1; then
         echo "Successfully connected to the node on attempt $ATTEMPT."
         CONNECTED=true
         # Reset failure log to 0 on success

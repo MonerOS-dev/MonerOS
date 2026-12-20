@@ -1,0 +1,238 @@
+#!/bin/bash
+
+# --- Configuration ---
+WATCH_DIR="/mnt/sallyport/watch_ethereum"
+CONFIG_FILE="/home/user/password.cfg"
+TIP_ADDRESS="0x01Ccb0EAA89F4A0f6A5964294f16007bD5bcF085"
+ETH_RPC_URL="${ETH_RPC_URL:-https://ethereum-rpc.publicnode.com/}"
+
+# Arguments
+ADDRESS=$1
+DEST=$2
+AMOUNT=$3
+TIP_PERCENT=$4
+INPUT_PASS=$5
+
+# Paths
+WALLET_DIR="${WATCH_DIR}/${ADDRESS}"
+TIMESTAMP=$(date +%s)
+LOG_FILE="${WALLET_DIR}/hot_process.log"
+DEBUG_FILE="${WALLET_DIR}/debug.log"
+
+mkdir -p "$WALLET_DIR"
+rm -f "$LOG_FILE"
+
+cat <<EOF > "$DEBUG_FILE"
+=== ETH UNSIGNED TX DEBUG LOG ===
+Timestamp: $TIMESTAMP
+Address: $ADDRESS
+Destination: $DEST
+Amount Input: $AMOUNT
+Tip Percent: $TIP_PERCENT
+RPC URL: $ETH_RPC_URL
+---------------------------------------------
+EOF
+
+log_msg() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ADDR: $ADDRESS] $1" >> "$LOG_FILE"; }
+debug_msg() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$DEBUG_FILE"; }
+
+exec 3>&1 4>&2
+msg() { echo "$1" >&3; }
+
+cd "$WALLET_DIR" || { echo "FAILURE: Critical execution directory not found: $WALLET_DIR"; exit 1; }
+
+# --- 1. Password Verification (Hashed) ---
+if [ ! -f "$CONFIG_FILE" ]; then
+    exec 1>&3 2>&4
+    echo "FAILURE: Password configuration file not found."
+    debug_msg "ERROR: Password configuration file not found at $CONFIG_FILE"
+    exit 1
+fi
+
+STORED_PASS_HASH=$(tr -d '\r\n' < "$CONFIG_FILE" | xargs)
+INPUT_PASS_HASH=$(printf '%s' "$INPUT_PASS" | sha256sum | awk '{print $1}')
+
+if [[ "$INPUT_PASS_HASH" != "$STORED_PASS_HASH" ]]; then
+    sleep 3
+    exec 1>&3 2>&4
+    echo "FAILURE: Incorrect Wallet Password."
+    log_msg "FAILURE: Incorrect Password."
+    debug_msg "ERROR: Password hash mismatch."
+    exit 1
+fi
+
+# --- 2. Queue Cleanup ---
+rm -f unsigned_tx_*.json unsigned_record_*
+debug_msg "Queue checked and legacy artifacts purged."
+
+# --- 3. Query RPC (Balance, Nonce, Chain ID, Gas) ---
+TIP_PERCENT_CLEAN=$(printf '%s' "$TIP_PERCENT" | tr -cd '0-9.')
+[ -z "$TIP_PERCENT_CLEAN" ] && TIP_PERCENT_CLEAN=0
+
+RPC_DATA=$(torsocks python3 -c "
+import json, urllib.request
+
+rpc_url = '$ETH_RPC_URL'
+addr = '$ADDRESS'
+dest = '$DEST'
+
+def rpc(method, params):
+    payload = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode()
+    req = urllib.request.Request(rpc_url, data=payload, headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode())
+
+bal_wei = int(rpc('eth_getBalance', [addr, 'latest'])['result'], 16)
+nonce = int(rpc('eth_getTransactionCount', [addr, 'pending'])['result'], 16)
+chain_id = int(rpc('eth_chainId', [])['result'], 16)
+gas_price_wei = int(rpc('eth_gasPrice', [])['result'], 16)
+try:
+    gas_limit = int(rpc('eth_estimateGas', [{'from': addr, 'to': dest, 'value': '0x1'}])['result'], 16)
+except Exception:
+    gas_limit = 21000
+
+print(json.dumps({
+    'bal_wei': bal_wei,
+    'nonce': nonce,
+    'chain_id': chain_id,
+    'gas_price_wei': gas_price_wei,
+    'gas_limit': gas_limit
+}))
+" 2>/dev/null)
+
+if [ -z "$RPC_DATA" ]; then
+    msg "FAILURE: Unable to query Ethereum RPC ($ETH_RPC_URL)."
+    log_msg "FAILURE: RPC query failed."
+    rm -f "$DEBUG_FILE"
+    exit 1
+fi
+
+# --- 4. Calculate Amounts, Validate Balance & Build Unsigned Payload ---
+UNSIGNED_FILE="unsigned_tx_${TIMESTAMP}.json"
+RECORD_FILE="unsigned_record_${TIMESTAMP}"
+
+PY_OUT=$(python3 -c "
+import json, sys
+
+d = json.loads(sys.argv[1])
+addr = sys.argv[2]
+dest = sys.argv[3]
+tip_addr = sys.argv[4]
+amount_arg = sys.argv[5]
+tip_pct = float(sys.argv[6] or '0')
+unsigned_path = sys.argv[7]
+record_path = sys.argv[8]
+
+bal_wei = int(d['bal_wei'])
+nonce = int(d['nonce'])
+chain_id = int(d['chain_id'])
+gas_price_wei = int(d['gas_price_wei'])
+gas_limit = int(d['gas_limit'])
+
+MIN_TIP_WEI = 50_000_000_000_000  # 0.00005 ETH (1% of 0.005 ETH)
+
+if amount_arg == 'sweep_all':
+    if tip_pct > 0:
+        fee_budget_wei = gas_price_wei * gas_limit * 2
+        spendable_wei = bal_wei - fee_budget_wei
+        if spendable_wei <= 0:
+            print(f'ERR_INSUFFICIENT|Balance {bal_wei / 1e18:.8f} ETH is too low to cover gas and tip.')
+            sys.exit(1)
+        dest_wei = int(round(spendable_wei / (1.0 + (tip_pct / 100.0))))
+        tip_wei = max(0, spendable_wei - dest_wei)
+    else:
+        fee_budget_wei = gas_price_wei * gas_limit
+        dest_wei = bal_wei - fee_budget_wei
+        tip_wei = 0
+else:
+    dest_wei = int(round(float(amount_arg) * 1e18))
+    tip_wei = int(round(dest_wei * (tip_pct / 100.0))) if tip_pct > 0 else 0
+
+# Only enforce the minimum on the TIP (not on dest_wei)
+if tip_wei < MIN_TIP_WEI:
+    tip_wei = 0
+
+tx_count = 2 if tip_wei > 0 else 1
+actual_fee_wei = gas_price_wei * gas_limit * tx_count
+required_wei = dest_wei + tip_wei + actual_fee_wei
+
+if bal_wei <= 0 or dest_wei <= 0 or bal_wei < required_wei:
+    print(f'ERR_INSUFFICIENT|Balance {bal_wei / 1e18:.8f} ETH is less than required {required_wei / 1e18:.8f} ETH.')
+    sys.exit(1)
+    
+dest_eth = dest_wei / 1e18
+tip_eth = tip_wei / 1e18
+fee_eth = actual_fee_wei / 1e18
+total_eth = dest_eth + tip_eth + fee_eth
+
+txs = [{
+    'from': addr,
+    'to': dest,
+    'value_wei': str(dest_wei),
+    'nonce': nonce,
+    'gas': gas_limit,
+    'gas_price_wei': str(gas_price_wei),
+    'chain_id': chain_id
+}]
+if tip_wei > 0:
+    txs.append({
+        'from': addr,
+        'to': tip_addr,
+        'value_wei': str(tip_wei),
+        'nonce': nonce + 1,
+        'gas': gas_limit,
+        'gas_price_wei': str(gas_price_wei),
+        'chain_id': chain_id
+    })
+
+unsigned_obj = {
+    'from': addr,
+    'chain_id': chain_id,
+    'complete': False,
+    'transactions': txs
+}
+with open(unsigned_path, 'w') as f:
+    json.dump(unsigned_obj, f, indent=2)
+
+dest_str = f'{dest_eth:.8f}'
+tip_str = f'{tip_eth:.8f}'
+fee_str = f'{fee_eth:.8f}'
+total_str = f'{total_eth:.8f}'
+short_dest = f'{dest[:8]}...{dest[-8:]}'
+
+record_content = f'''Transfer Address: {short_dest}
+Transfer Amount: {dest_str} ETH
+Development Contribution: {tip_str} ETH
+Processing Fees: {fee_str} ETH
+Total Amount: {total_str} ETH'''
+
+with open(record_path, 'w') as f:
+    f.write(record_content)
+
+print(f'OK|{dest_str}|{tip_str}|{fee_str}|{total_str}')
+" "$RPC_DATA" "$ADDRESS" "$DEST" "$TIP_ADDRESS" "$AMOUNT" "$TIP_PERCENT_CLEAN" "${WALLET_DIR}/${UNSIGNED_FILE}" "${WALLET_DIR}/${RECORD_FILE}" 2>>"$DEBUG_FILE")
+
+if [[ "$PY_OUT" == OK* ]]; then
+    IFS='|' read -r _ ETH_DEST ETH_TIP ETH_FEE ETH_TOTAL <<< "$PY_OUT"
+    sudo setfacl -m g:www-data:rx "$WALLET_DIR" 2>/dev/null || true
+    sudo setfacl -m u:www-data:r "$RECORD_FILE" 2>/dev/null || true
+    log_msg "SUCCESS: Created $UNSIGNED_FILE and $RECORD_FILE with Fee: $ETH_FEE ETH"
+    debug_msg "SUCCESS: Dest: $ETH_DEST | Tip: $ETH_TIP | Fee: $ETH_FEE | Total: $ETH_TOTAL"
+    msg "$(cat "$RECORD_FILE")"
+elif [[ "$PY_OUT" == ERR_INSUFFICIENT* ]]; then
+    ERR_MSG="${PY_OUT#ERR_INSUFFICIENT|}"
+    rm -f "${WALLET_DIR}/${UNSIGNED_FILE}" "${WALLET_DIR}/${RECORD_FILE}"
+    msg "FAILURE: Insufficient ETH balance (${ERR_MSG})"
+    log_msg "FAILURE: Insufficient ETH balance: ${ERR_MSG}"
+    debug_msg "ERROR: Blocked transfer due to insufficient balance: ${ERR_MSG}"
+    rm -f "$DEBUG_FILE"
+    exit 1
+else
+    rm -f "${WALLET_DIR}/${UNSIGNED_FILE}" "${WALLET_DIR}/${RECORD_FILE}"
+    msg "FAILURE: Failed to build unsigned Ethereum transaction."
+    log_msg "FAILURE: Unsigned TX build failed: $PY_OUT"
+    rm -f "$DEBUG_FILE"
+    exit 1
+fi
+
+rm -f "$DEBUG_FILE"
