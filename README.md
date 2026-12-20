@@ -120,7 +120,7 @@ The hardware requirements for HotWalletOS vary depending on how you want to run 
 
 ## Downloading or Building the Software
 
-From a security standpoint, building the software yourself is best, but you can download a ready-built version at https://gitlab.com/moneros-group/MonerOS/-/releases.
+From a security standpoint, building the software yourself is best, but you can download a ready-built version at https://archive.org/download/moner-os-v-5.001-full/MonerOS-v5.001-Full.zip.
 
 **Building the Software:**
 ```bash
